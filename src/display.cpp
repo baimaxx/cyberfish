@@ -1,0 +1,225 @@
+#include "display.h"
+#include "board.h"
+#include "exio.h"
+
+#include <Arduino.h>
+#include <driver/spi_master.h>
+#include <esp_heap_caps.h>
+#include <esp_lcd_panel_io.h>
+#include <esp_lcd_panel_rgb.h>
+
+esp_lcd_panel_handle_t panel_handle = nullptr;
+
+static spi_device_handle_t s_spi = nullptr;
+
+// 每个 bounce buffer 的行数。必须能整除 640（驱动要求 fb_size % bb_size == 0）。
+// 16 行 = 15360 字节，两块共 30KB 内部 RAM。
+// 试过 32 行：帧虽然完整，但单次 DMA 传输 30KB 太慢，整帧被拖到 40fps，
+// 所以还是 16 行 + 把 ISR 压到 3.3 cyc/px 更划算。
+#define BB_LINES 16
+
+static uint32_t s_req_pclk = 0;
+static volatile uint32_t s_vsync_cnt = 0;
+
+// ---------------- ST7701 初始化（3 线 SPI：1bit cmd + 8bit addr） ----------------
+static void st_write(bool is_data, uint8_t v) {
+  spi_transaction_t t = {};
+  t.cmd = is_data ? 1 : 0;
+  t.addr = v;
+  t.length = 0;
+  t.rxlength = 0;
+  spi_device_transmit(s_spi, &t);
+}
+static inline void cmd(uint8_t c) { st_write(false, c); }
+static inline void dat(uint8_t d) { st_write(true, d); }
+
+static void st7701_panel_init() {
+  exio_write(EXIO_LCD_CS, false);  // CS 低有效
+  delay(10);
+
+  cmd(0xFF); dat(0x77); dat(0x01); dat(0x00); dat(0x00); dat(0x13);
+  cmd(0xEF); dat(0x08);
+  cmd(0xFF); dat(0x77); dat(0x01); dat(0x00); dat(0x00); dat(0x10);
+  cmd(0xC0); dat(0x4F); dat(0x00);
+  cmd(0xC1); dat(0x10); dat(0x02);
+  cmd(0xC2); dat(0x07); dat(0x02);
+  cmd(0xCC); dat(0x10);
+  cmd(0xB0); dat(0x00); dat(0x10); dat(0x17); dat(0x0D); dat(0x11); dat(0x06);
+             dat(0x05); dat(0x08); dat(0x07); dat(0x1F); dat(0x04); dat(0x11);
+             dat(0x0E); dat(0x29); dat(0x30); dat(0x1F);
+  cmd(0xB1); dat(0x00); dat(0x0D); dat(0x14); dat(0x0E); dat(0x11); dat(0x06);
+             dat(0x04); dat(0x08); dat(0x08); dat(0x20); dat(0x05); dat(0x13);
+             dat(0x13); dat(0x26); dat(0x30); dat(0x1F);
+  cmd(0xFF); dat(0x77); dat(0x01); dat(0x00); dat(0x00); dat(0x11);
+  cmd(0xB0); dat(0x65);
+  cmd(0xB1); dat(0x71);
+  cmd(0xB2); dat(0x82);
+  cmd(0xB3); dat(0x80);
+  cmd(0xB5); dat(0x42);
+  cmd(0xB7); dat(0x85);
+  cmd(0xB8); dat(0x20);
+  cmd(0xC0); dat(0x09);
+  cmd(0xC1); dat(0x78);
+  cmd(0xC2); dat(0x78);
+  cmd(0xD0); dat(0x88);
+  cmd(0xEE); dat(0x42);
+
+  cmd(0xE0); dat(0x00); dat(0x00); dat(0x02);
+  cmd(0xE1); dat(0x04); dat(0xA0); dat(0x06); dat(0xA0); dat(0x05); dat(0xA0);
+             dat(0x07); dat(0xA0); dat(0x00); dat(0x44); dat(0x44);
+  cmd(0xE2); dat(0x00); dat(0x00); dat(0x00); dat(0x00); dat(0x00); dat(0x00);
+             dat(0x00); dat(0x00); dat(0x00); dat(0x00); dat(0x00); dat(0x00);
+  cmd(0xE3); dat(0x00); dat(0x00); dat(0x22); dat(0x22);
+  cmd(0xE4); dat(0x44); dat(0x44);
+  cmd(0xE5); dat(0x0C); dat(0x90); dat(0xA0); dat(0xA0); dat(0x0E); dat(0x92);
+             dat(0xA0); dat(0xA0); dat(0x08); dat(0x8C); dat(0xA0); dat(0xA0);
+             dat(0x0A); dat(0x8E); dat(0xA0); dat(0xA0);
+  cmd(0xE6); dat(0x00); dat(0x00); dat(0x22); dat(0x22);
+  cmd(0xE7); dat(0x44); dat(0x44);
+  cmd(0xE8); dat(0x0D); dat(0x91); dat(0xA0); dat(0xA0); dat(0x0F); dat(0x93);
+             dat(0xA0); dat(0xA0); dat(0x09); dat(0x8D); dat(0xA0); dat(0xA0);
+             dat(0x0B); dat(0x8F); dat(0xA0); dat(0xA0);
+  cmd(0xEB); dat(0x00); dat(0x00); dat(0xE4); dat(0xE4); dat(0x44); dat(0x00); dat(0x40);
+  cmd(0xED); dat(0xFF); dat(0xF5); dat(0x47); dat(0x6F); dat(0x0B); dat(0xA1);
+             dat(0xAB); dat(0xFF); dat(0xFF); dat(0xBA); dat(0x1A); dat(0xB0);
+             dat(0xF6); dat(0x74); dat(0x5F); dat(0xFF);
+  cmd(0xEF); dat(0x08); dat(0x08); dat(0x08); dat(0x40); dat(0x3F); dat(0x64);
+  cmd(0xFF); dat(0x77); dat(0x01); dat(0x00); dat(0x00); dat(0x00);
+  cmd(0xFF); dat(0x77); dat(0x01); dat(0x00); dat(0x00); dat(0x13);
+  cmd(0xE6); dat(0x16); dat(0x7C);
+  cmd(0xE8); dat(0x00); dat(0x0E);
+  cmd(0xFF); dat(0x77); dat(0x01); dat(0x00); dat(0x00); dat(0x00);
+  cmd(0x11); dat(0x00);
+  delay(200);
+  cmd(0xFF); dat(0x77); dat(0x01); dat(0x00); dat(0x00); dat(0x13);
+  cmd(0xE8); dat(0x00); dat(0x0C);
+  delay(150);
+  cmd(0xE8); dat(0x00); dat(0x00);
+  cmd(0xFF); dat(0x77); dat(0x01); dat(0x00); dat(0x00); dat(0x00);
+  cmd(0x29); dat(0x00);
+  cmd(0x35); dat(0x00);
+  cmd(0x11); dat(0x00);  // sleep out
+  delay(200);
+  cmd(0x29); dat(0x00);  // display on
+  cmd(0x29); dat(0x00);
+  delay(100);
+
+  exio_write(EXIO_LCD_CS, true);
+}
+
+// ---------------- RGB 面板：no_fb 模式 ----------------
+
+static bool IRAM_ATTR on_bounce_empty(esp_lcd_panel_handle_t, void *bounce_buf, int pos_px, int len_bytes,
+                                      void *) {
+  return render_bounce(bounce_buf, pos_px, len_bytes);
+}
+
+static bool IRAM_ATTR on_vsync(esp_lcd_panel_handle_t, const esp_lcd_rgb_panel_event_data_t *, void *) {
+  s_vsync_cnt++;
+  return false;
+}
+
+static bool rgb_panel_init(uint32_t pclk_hz) {
+  esp_lcd_rgb_panel_config_t cfg = {};
+  cfg.clk_src = LCD_CLK_SRC_PLL240M;
+  cfg.timings.pclk_hz = pclk_hz;
+  cfg.timings.h_res = LCD_H_RES;
+  cfg.timings.v_res = LCD_V_RES;
+  cfg.timings.hsync_pulse_width = 10;
+  cfg.timings.hsync_back_porch = 70;
+  cfg.timings.hsync_front_porch = 60;
+  cfg.timings.vsync_pulse_width = 10;
+  cfg.timings.vsync_back_porch = 20;
+  cfg.timings.vsync_front_porch = 20;
+  cfg.timings.flags.pclk_active_neg = 0;
+  cfg.data_width = 16;
+  cfg.bits_per_pixel = 16;
+  cfg.num_fbs = 0;
+  cfg.bounce_buffer_size_px = BB_LINES * LCD_H_RES;
+  cfg.dma_burst_size = 64;
+  cfg.hsync_gpio_num = PIN_LCD_HSYNC;
+  cfg.vsync_gpio_num = PIN_LCD_VSYNC;
+  cfg.de_gpio_num = PIN_LCD_DE;
+  cfg.pclk_gpio_num = PIN_LCD_PCLK;
+  cfg.disp_gpio_num = -1;
+  for (int i = 0; i < 16; i++) cfg.data_gpio_nums[i] = LCD_DATA_PINS[i];
+  cfg.flags.no_fb = true;  // 不分配 framebuffer，全靠 on_bounce_empty 现场生成
+
+  if (esp_lcd_new_rgb_panel(&cfg, &panel_handle) != ESP_OK) return false;
+
+  esp_lcd_rgb_panel_event_callbacks_t cbs = {};
+  cbs.on_bounce_empty = on_bounce_empty;
+  cbs.on_vsync = on_vsync;
+  // 必须在 panel_init 之前注册：panel_init 会启动 DMA，没回调的话第一帧就是垃圾
+  if (esp_lcd_rgb_panel_register_event_callbacks(panel_handle, &cbs, nullptr) != ESP_OK) return false;
+
+  esp_lcd_panel_reset(panel_handle);
+  esp_lcd_panel_init(panel_handle);
+  return true;
+}
+
+bool display_init(uint32_t pclk_hz) {
+  s_req_pclk = pclk_hz;
+
+  exio_write(EXIO_LCD_RST, false);
+  delay(10);
+  exio_write(EXIO_LCD_RST, true);
+  delay(50);
+
+  spi_bus_config_t bus = {};
+  bus.mosi_io_num = PIN_LCD_SPI_MOSI;
+  bus.miso_io_num = -1;
+  bus.sclk_io_num = PIN_LCD_SPI_SCLK;
+  bus.quadwp_io_num = -1;
+  bus.quadhd_io_num = -1;
+  bus.max_transfer_sz = 64;
+  if (spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO) != ESP_OK) return false;
+
+  spi_device_interface_config_t dev = {};
+  dev.command_bits = 1;
+  dev.address_bits = 8;
+  dev.mode = SPI_MODE0;
+  dev.clock_speed_hz = 80 * 1000 * 1000;
+  dev.spics_io_num = -1;
+  dev.queue_size = 1;
+  if (spi_bus_add_device(SPI2_HOST, &dev, &s_spi) != ESP_OK) return false;
+
+  st7701_panel_init();
+  if (!rgb_panel_init(pclk_hz)) return false;
+
+  ledcAttach(PIN_LCD_BL, 20000, 10);
+  ledcWrite(PIN_LCD_BL, 0);  // 面板刚开显示、还没有有效数据，先不亮，等画面稳定再渐亮
+  return true;
+}
+
+void display_backlight_fade_in(uint8_t percent, int steps, int step_ms) {
+  for (int i = 1; i <= steps; i++) {
+    display_set_backlight((uint8_t)((int)percent * i / steps));
+    delay(step_ms);
+  }
+}
+
+void display_set_backlight(uint8_t percent) {
+  if (percent > 100) percent = 100;
+  uint32_t duty = percent * 1024 / 100;
+  if (duty > 1023) duty = 1023;
+  ledcWrite(PIN_LCD_BL, duty);
+}
+
+// LCD_CAM 只能整数分频：实际 PCLK = 240MHz / n
+uint32_t display_actual_pclk() {
+  if (!s_req_pclk) return 0;
+  uint32_t n = (240000000u + s_req_pclk / 2) / s_req_pclk;
+  if (n < 1) n = 1;
+  return 240000000u / n;
+}
+
+// 理论刷新率 = PCLK / (h_total * v_total)
+uint32_t display_refresh_hz() {
+  uint32_t pclk = display_actual_pclk();
+  uint32_t h_total = LCD_H_RES + 10 + 70 + 60;
+  uint32_t v_total = LCD_V_RES + 10 + 20 + 20;
+  return pclk / (h_total * v_total);
+}
+
+uint32_t display_vsync_count() { return s_vsync_cnt; }

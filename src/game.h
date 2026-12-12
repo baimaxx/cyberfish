@@ -1,0 +1,31 @@
+#pragma once
+#include <stdint.h>
+#include "snap.h"
+
+void game_init();
+void game_update(float dt);
+void game_build(Snapshot *s);  // 主循环每帧填一次快照
+void game_wipe_save();        // 清空存档并重启，回到出厂状态
+void game_apply_mute();       // 把存下来的静音设置应用到蜂鸣器
+uint8_t game_brightness();    // 存下来的屏幕亮度（百分比）
+float game_tod();             // 一天里的时刻 0..1（调试用）
+float game_night();           // 夜色程度 0..1（调试用）
+void game_set_tod(float t);   // 跳到指定时刻（调试用）
+void game_toggle_mute();      // 串口调试用：切换静音
+void game_save_now();         // 串口调试用：立刻存一次
+void game_save_erase();       // 串口调试用：擦掉裸存档区
+void game_debug_roll_kind();               // 串口调试用：把活着的鱼的品种全部重新随机
+void game_debug_set_len(int which, float len);  // 串口调试用：把指定槽位的鱼设成指定体长
+
+void game_touch_down(int x, int y);
+void game_touch_move(int x, int y);
+void game_touch_up();
+void game_shake(float strength);
+
+int game_fish_alive();
+uint32_t game_hud_sig();  // HUD 内容变了就换一个值，主循环据此重画 HUD 条带
+uint32_t game_fish_band_missing();  // 诊断：有鱼的绘制格没进某个 16 行块的分桶表
+void game_fish_states();           // 调试：打印每条鱼的品种/体长/幽灵态/饥饿度
+uint32_t game_fish_in_hud();        // 诊断：鱼身伸进了 ISR 直接拷 HUD 缓存的那几行
+uint32_t game_side_flip();          // 诊断：背侧朝向按老规则这一帧翻了的次数
+uint32_t game_hud_straddle();       // 诊断：跨在 HUD 缓存边界上的图元数

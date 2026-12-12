@@ -1,0 +1,17 @@
+# PlatformIO
+.pio/
+
+# 调试日志
+*.log
+
+# 调试抓帧（要进仓库的截图在 docs/screenshots/）
+*.png
+!docs/screenshots/*.png
+
+# Python
+__pycache__/
+*.pyc
+
+# 编辑器
+.vscode/
+.idea/

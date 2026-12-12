@@ -1,0 +1,1775 @@
+// 鱼群仿真 + 玩法。全部是浮点，主循环里跑；每帧把结果压成 snap.h 里的整数快照交给 ISR。
+#include "game.h"
+#include "buzzer.h"
+#include "display.h"
+#include "glyphs.h"
+#include "render.h"
+
+#include <Arduino.h>
+#include <Preferences.h>
+#include <esp_flash.h>
+#include <esp_system.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+// ---------------- 调色 ----------------
+static inline constexpr uint16_t rgb565(int r, int g, int b) {
+  return (uint16_t)((((r < 0 ? 0 : (r > 255 ? 255 : r)) & 0xF8) << 8) |
+                    (((g < 0 ? 0 : (g > 255 ? 255 : g)) & 0xFC) << 3) |
+                    ((b < 0 ? 0 : (b > 255 ? 255 : b)) >> 3));
+}
+
+static inline uint16_t lerp565(uint16_t a, uint16_t b, int t) {  // t: 0..256
+  const int ar = (a >> 11) & 31, ag = (a >> 5) & 63, ab = a & 31;
+  const int br = (b >> 11) & 31, bg = (b >> 5) & 63, bb = b & 31;
+  return (uint16_t)((((ar + (((br - ar) * t) >> 8)) & 31) << 11) |
+                    (((ag + (((bg - ag) * t) >> 8)) & 63) << 5) |
+                    ((ab + (((bb - ab) * t) >> 8)) & 31));
+}
+
+static inline uint16_t dim565(uint16_t c, int k) {  // k: 0..256
+  return (uint16_t)(((((c >> 11) & 31) * k >> 8) << 11) | ((((c >> 5) & 63) * k >> 8) << 5) |
+                    (((c & 31) * k >> 8)));
+}
+
+static uint16_t hsv565(float h, float s, float v) {
+  h = fmodf(h, 360.0f);
+  if (h < 0) h += 360.0f;
+  const float c = v * s;
+  const float x = c * (1.0f - fabsf(fmodf(h / 60.0f, 2.0f) - 1.0f));
+  const float m = v - c;
+  float r, g, b;
+  if (h < 60) { r = c; g = x; b = 0; }
+  else if (h < 120) { r = x; g = c; b = 0; }
+  else if (h < 180) { r = 0; g = c; b = x; }
+  else if (h < 240) { r = 0; g = x; b = c; }
+  else if (h < 300) { r = x; g = 0; b = c; }
+  else { r = c; g = 0; b = x; }
+  return rgb565((int)((r + m) * 255.0f), (int)((g + m) * 255.0f), (int)((b + m) * 255.0f));
+}
+
+static inline float clampf(float v, float lo, float hi) {
+  return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static inline float rnd(float a, float b) {
+  return a + (b - a) * (float)(esp_random() & 0xFFFFFF) / 16777216.0f;
+}
+
+static const uint16_t COL_WHITE = rgb565(255, 255, 255);
+static const uint16_t COL_LABEL = rgb565(190, 205, 230);
+static const uint16_t COL_DIM = rgb565(110, 128, 160);
+static const uint16_t COL_GOLD = rgb565(255, 208, 96);
+static const uint16_t COL_MSG = rgb565(232, 246, 255);
+static const uint16_t COL_BARBACK = rgb565(22, 30, 46);
+static const uint16_t COL_HUNGER = rgb565(255, 138, 72);
+static const uint16_t COL_WATER = rgb565(72, 200, 255);
+static const uint16_t COL_BTN = rgb565(18, 28, 44);
+static const uint16_t COL_BTN_HI = rgb565(44, 96, 138);
+static const uint16_t COL_PANEL = rgb565(10, 16, 28);
+static const uint16_t COL_HEART = rgb565(255, 96, 140);
+static const uint16_t COL_SPARK = rgb565(255, 240, 180);
+static const uint16_t MURK = rgb565(96, 88, 44);
+
+struct Pal {
+  uint16_t wtop, wbot, ray, surf, air, sand, hud;
+};
+
+static const Pal PAL_DAY = {rgb565(26, 150, 196), rgb565(4, 22, 58),   rgb565(150, 230, 255),
+                            rgb565(210, 248, 255), rgb565(8, 12, 22),  rgb565(64, 58, 82),
+                            rgb565(6, 10, 18)};
+static const Pal PAL_NIGHT = {rgb565(8, 44, 104),   rgb565(2, 6, 26),    rgb565(70, 130, 230),
+                              rgb565(140, 190, 255), rgb565(3, 4, 10),   rgb565(26, 26, 44),
+                              rgb565(3, 5, 12)};
+static const Pal PAL_NEON = {rgb565(70, 24, 140),   rgb565(12, 4, 44),   rgb565(255, 90, 220),
+                             rgb565(255, 190, 255), rgb565(5, 2, 12),    rgb565(44, 22, 66),
+                             rgb565(6, 2, 14)};
+
+static Pal pal_blend(const Pal &a, const Pal &b, int t) {
+  Pal p;
+  p.wtop = lerp565(a.wtop, b.wtop, t);
+  p.wbot = lerp565(a.wbot, b.wbot, t);
+  p.ray = lerp565(a.ray, b.ray, t);
+  p.surf = lerp565(a.surf, b.surf, t);
+  p.air = lerp565(a.air, b.air, t);
+  p.sand = lerp565(a.sand, b.sand, t);
+  p.hud = lerp565(a.hud, b.hud, t);
+  return p;
+}
+
+// 调色板过渡用浮点状态。整数插值做不到「每帧挪一点点」：1ms 的帧间隔下指数平滑的系数
+// 会截断成 0 或 1，而色差最多 63，t=1 时 (63*1)>>8 还是 0，调色板就整个冻住，
+// 灯光切换看起来只有右上角的文字在变。
+#define PAL_N 7  // 顺序同 Pal：wtop wbot ray surf air sand hud
+static float s_palf[PAL_N][3];
+
+static void pal_unpack(uint16_t c, float *o) {
+  o[0] = (float)((c >> 11) & 31);
+  o[1] = (float)((c >> 5) & 63);
+  o[2] = (float)(c & 31);
+}
+
+static uint16_t pal_pack(const float *v) {
+  int r = (int)(v[0] + 0.5f), g = (int)(v[1] + 0.5f), b = (int)(v[2] + 0.5f);
+  if (r > 31) r = 31;
+  if (g > 63) g = 63;
+  if (b > 31) b = 31;
+  return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
+static void pal_snap(Pal *p, const Pal &src) {
+  const uint16_t v[PAL_N] = {src.wtop, src.wbot, src.ray, src.surf, src.air, src.sand, src.hud};
+  for (int i = 0; i < PAL_N; i++) pal_unpack(v[i], s_palf[i]);
+  *p = src;
+}
+
+static void pal_ease(Pal *p, const Pal &target, float k) {
+  const uint16_t v[PAL_N] = {target.wtop, target.wbot, target.ray,
+                             target.surf, target.air, target.sand, target.hud};
+  uint16_t o[PAL_N];
+  for (int i = 0; i < PAL_N; i++) {
+    float t[3];
+    pal_unpack(v[i], t);
+    for (int j = 0; j < 3; j++) s_palf[i][j] += (t[j] - s_palf[i][j]) * k;
+    o[i] = pal_pack(s_palf[i]);
+  }
+  p->wtop = o[0];
+  p->wbot = o[1];
+  p->ray = o[2];
+  p->surf = o[3];
+  p->air = o[4];
+  p->sand = o[5];
+  p->hud = o[6];
+}
+
+// ---------------- 状态 ----------------
+#define WATER_FULL 56.0f
+#define WATER_EMPTY 596.0f
+
+struct Fish {
+  uint8_t alive, ghost, kind;
+  float x, y, vx, vy, heading, phase, len, growth;
+  float scale;  // 个体体型系数：每条鱼长大后的个头不一样
+  float tx, ty, t_next;
+  float hunger, happy, age, ghost_t, flash, scare;
+  float depth;
+  int food;
+  int8_t side, side_naive;  // 背侧取哪个垂线（±1）；side_naive 只给诊断用
+};
+
+// 鱼的品种。颜色照着真鱼配：体色头→尾渐变，band 是条纹/斑块色，band_mask 的第 k 位
+// 表示第 k 节脊盘用 band 色（0 = 没有条纹）。鳍按 尾鳍/背鳍/腹鳍 排。
+struct FishKind {
+  const char *name;
+  uint16_t body0, body1, band, rim, hi;
+  uint16_t fin[3];
+};
+static const FishKind FISH_KINDS[] = {
+    // 小丑鱼：橙身三道白环
+    {"小丑鱼", rgb565(255, 118, 26), rgb565(240, 92, 16), rgb565(250, 250, 244),
+     rgb565(60, 26, 10), rgb565(255, 190, 130),
+     {rgb565(250, 110, 20), rgb565(255, 130, 40), rgb565(245, 105, 25)}},
+    // 黄金吊：通体明黄
+    {"黄金吊", rgb565(252, 214, 32), rgb565(236, 186, 18), 0,
+     rgb565(150, 110, 8), rgb565(255, 246, 170),
+     {rgb565(248, 205, 28), rgb565(250, 210, 34), rgb565(240, 195, 24)}},
+    // 蓝吊：宝蓝身、黑纹、黄尾
+    {"蓝吊", rgb565(28, 84, 214), rgb565(18, 58, 176), rgb565(14, 16, 30),
+     rgb565(10, 20, 60), rgb565(110, 170, 255),
+     {rgb565(250, 212, 44), rgb565(24, 70, 196), rgb565(24, 70, 196)}},
+    // 锦鲤：白底红斑
+    {"锦鲤", rgb565(244, 242, 236), rgb565(236, 232, 224), rgb565(222, 58, 34),
+     rgb565(120, 120, 120), rgb565(255, 255, 255),
+     {rgb565(226, 70, 44), rgb565(244, 240, 234), rgb565(244, 240, 234)}},
+    // 霓虹灯鱼：前半身霓虹蓝、后半身红
+    {"霓虹灯鱼", rgb565(64, 206, 255), rgb565(214, 44, 44), 0,
+     rgb565(12, 40, 70), rgb565(190, 246, 255),
+     {rgb565(224, 52, 52), rgb565(72, 196, 248), rgb565(206, 214, 224)}},
+    // 孔雀鱼：灰橄榄身、橙红大尾
+    {"孔雀鱼", rgb565(168, 176, 168), rgb565(132, 148, 170), rgb565(60, 70, 84),
+     rgb565(70, 78, 88), rgb565(226, 232, 236),
+     {rgb565(255, 86, 52), rgb565(255, 150, 64), rgb565(214, 220, 228)}},
+    // 斗鱼：深红身、蓝紫鳍
+    {"斗鱼", rgb565(206, 24, 48), rgb565(160, 12, 66), 0,
+     rgb565(70, 6, 20), rgb565(255, 128, 150),
+     {rgb565(62, 64, 224), rgb565(196, 30, 70), rgb565(86, 44, 206)}},
+    // 神仙鱼：银身黑横纹
+    {"神仙鱼", rgb565(226, 230, 236), rgb565(204, 210, 220), rgb565(22, 24, 30),
+     rgb565(90, 96, 106), rgb565(255, 255, 255),
+     {rgb565(190, 196, 206), rgb565(40, 44, 54), rgb565(206, 212, 220)}},
+};
+#define FISH_KIND_N ((int)(sizeof(FISH_KINDS) / sizeof(FISH_KINDS[0])))
+// 各品种的条纹位置（脊盘下标 0..9）
+static const uint16_t FISH_BAND_MASK[FISH_KIND_N] = {
+    0x124,  // 小丑鱼：2、5、8 三道白环
+    0x000,  // 黄金吊：无
+    0x0F8,  // 蓝吊：2–6 一道黑纹
+    0x198,  // 锦鲤：1、2 和 6、7 两块红斑
+    0x000,  // 霓虹灯鱼：无
+    0x048,  // 孔雀鱼：3、6 两道暗纹
+    0x000,  // 斗鱼：无
+    0x128,  // 神仙鱼：2、4、7 三道黑纹
+};
+
+struct Plant {
+  float x, h, ph, hue;
+  uint8_t kind;  // 0 海草 1 石头 2 珊瑚
+};
+
+struct Bubble {
+  uint8_t alive;
+  float x, y, vy, ph;
+  uint8_t r;
+};
+
+struct Food {
+  uint8_t alive;
+  float x, y, vy, ph, rest;
+};
+
+struct Part {
+  float x, y, vx, vy, ph;
+};
+
+struct Ripple {
+  uint8_t alive;
+  float x, y, r, life;
+};
+
+struct Spark {
+  uint8_t alive, kind, sz;
+  float x, y, vy, life;
+  uint16_t c;
+};
+
+static Fish s_fish[MAX_FISH];
+static Plant s_plant[MAX_PLANT];
+static Bubble s_bub[MAX_BUBBLE];
+static Food s_food[MAX_FOOD];
+static Part s_part[MAX_PART];
+static Ripple s_rip[MAX_RIPPLE];
+static Spark s_spk[MAX_SPARK];
+
+static float s_time = 0, s_boot = 0;
+static float s_water_y = WATER_EMPTY;
+static float s_wave = 1.0f;
+static float s_ray_gain = 0;
+static float s_murk = 0;
+static float s_water = 100;
+static float s_tod = 0.2f;
+static int s_coins = 30;
+static int s_light = 0;  // 0 自动 1 白天 2 夜晚 3 霓虹
+static Pal s_pal = PAL_DAY;
+static bool s_live = false;
+static bool s_hud = false;
+static bool s_finger = false;
+static int s_finger_x = 0, s_finger_y = 0;
+static float s_finger_t = 0;
+static float s_coin_t = 0, s_alert_t = 6, s_save_t = 0;
+static float s_emit_t[3] = {0.2f, 0.5f, 0.9f};
+static float s_btn_flash[4];
+static float s_night_prev = 0;
+static char s_msg[48];
+static float s_msg_t = 0;
+static uint32_t s_fish_band_missing = 0;  // 有鱼的绘制格没进某个 16 行块的分桶表
+static uint32_t s_side_flip = 0;          // 诊断：背侧朝向按老规则这一帧翻了的次数
+static uint32_t s_hud_straddle = 0;       // 诊断：跨在 HUD 缓存边界上的图元数
+static uint32_t s_fish_in_hud = 0;        // 鱼身伸进了 ISR 直接拷 HUD 缓存的那几行
+static int s_stage = 0;
+
+static const char *BTN_LABEL[4] = {"换水", "灯光", "孵化", "设置"};
+static const int BTN_COST[4] = {10, 0, 50, 0};
+static const char *LIGHT_LABEL[4] = {"自动", "白天", "夜晚", "霓虹"};
+
+// 定点正弦表（Q7，一圈 64 格）：水面波形每帧要算 480 次，查表比 sinf 便宜一个数量级
+static int8_t s_sin64[64];
+static uint32_t s_rowcol_sig = 0;
+
+static inline int isin64(int a) { return s_sin64[a & 63]; }
+
+static const float EMIT_X[3] = {58.0f, 300.0f, 438.0f};
+
+// 脊线各点半径占体长的比例：头小、腹部最粗、尾柄收细。
+// 相邻两节的半径和必须不小于脊盘间距（0.84/9 ≈ 0.0933 倍体长），否则鱼竖着游时
+// 一行会从两节之间漏过去，鱼身上就缺一条横带。原来尾柄那两节是 0.050 + 0.032 = 0.082，
+// 差一截；现在 0.056 + 0.042 = 0.098，全朝向都接得上。
+static const float RADIUS[SPINE_N] = {0.070f, 0.110f, 0.140f, 0.150f, 0.142f,
+                                      0.122f, 0.098f, 0.074f, 0.056f, 0.042f};
+
+static const float RAY_X[MAX_RAYS] = {70, 175, 265, 355, 430};
+static const float RAY_W[MAX_RAYS] = {26, 18, 34, 22, 16};
+static const float RAY_LV[MAX_RAYS] = {10, 7, 11, 8, 6};
+static const float RAY_SLANT = 0.18f;
+static const float RAY_GROW = 0.10f;
+
+static Preferences s_prefs;
+
+// 设置面板：亮度滑块 + 声音开关。面板盖住沙底那一条，点面板外面收起。
+#define SET_Y0 444        // 面板顶边；底边就是按钮栏，按钮栏留着好收面板
+#define SET_ROW2 520      // 第二行（声音）顶边
+#define SET_TXT_DY 10     // 两行文字都从行顶下移这么多：字放大 2 倍后高 52，行高 76，正好居中
+#define SET_SL_X0 120     // 亮度滑块左右端
+#define SET_SL_X1 396
+#define SET_SL_H 28
+#define SET_SW_W 180      // 声音开关宽
+#define SET_SW_H 40
+#define BRIGHT_MIN 10
+#define BRIGHT_MAX 100
+static uint8_t s_bright = 80;
+static bool s_mute = true;  // 默认静音，和出厂时一致
+static bool s_settings = false;
+static bool s_drag = false;  // 正在拖亮度滑块
+static bool s_ui_dirty = false;  // 亮度/静音改过了，等下一次 game_update 写进裸存档
+struct UiSave {
+  uint8_t bright, mute;
+};
+// 亮度和静音不能单独写 NVS：NVS 一次写 4~5ms，超过帧末那 2.7ms 空档，
+// 屏幕中断被推迟就是一道横线。所以这两项跟存档一起走裸 flash（分块写，每块等帧末空档）。
+// Save.light 这个 int32 原来只存灯光档位（0..3），现在把这两项也塞进去，存档布局不变。
+static int32_t ui_pack() { return (int32_t)s_light | ((int32_t)s_bright << 8) | ((int32_t)(s_mute ? 1 : 0) << 16); }
+static bool ui_unpack(int32_t v) {
+  const int l = v & 0xFF, b = (v >> 8) & 0xFF;
+  if (l < 0 || l > 3 || b < BRIGHT_MIN || b > BRIGHT_MAX) return false;  // 老存档：只有灯光档位
+  s_light = l;
+  s_bright = (uint8_t)b;
+  s_mute = ((v >> 16) & 1) != 0;
+  return true;
+}
+static void save_ui() { s_ui_dirty = true; }
+static void load_ui() {
+  UiSave u;
+  if (s_prefs.getBytes("ui", &u, sizeof(u)) != (int)sizeof(u)) return;
+  if (u.bright >= BRIGHT_MIN && u.bright <= BRIGHT_MAX) s_bright = u.bright;
+  s_mute = u.mute != 0;
+}
+static void bright_from_x(int x) {
+  int v = BRIGHT_MIN + (x - SET_SL_X0) * (BRIGHT_MAX - BRIGHT_MIN) / (SET_SL_X1 - SET_SL_X0);
+  if (v < BRIGHT_MIN) v = BRIGHT_MIN;
+  if (v > BRIGHT_MAX) v = BRIGHT_MAX;
+  v = (v + 2) / 5 * 5;  // 取整到 5%
+  if ((uint8_t)v != s_bright) {
+    s_bright = (uint8_t)v;
+    display_set_backlight(s_bright);
+  }
+}
+
+// ---------------- 文本缓存 ----------------
+struct Cached {
+  char key[48];
+  int w;
+  TextSnap t;
+};
+static Cached s_txt[MAX_TEXT];
+
+// 个体体型系数：成长值喂着喂着就都收敛到 1，不加这一项长大后每条鱼一样大。
+// 存在 FishSave 的 pad 字节里；老存档那一位是 0，按槽位补出个体差异，存一次就写实了。
+#define FISH_SCALE_MIN 0.55f
+#define FISH_SCALE_SPAN 0.60f
+static float fish_scale_of(uint8_t pad, int i) {
+  if (pad) return FISH_SCALE_MIN + (pad / 255.0f) * FISH_SCALE_SPAN;
+  return FISH_SCALE_MIN + FISH_SCALE_SPAN * (0.12f + 0.88f * (float)((i * 37) % 8) / 7.0f);
+}
+static uint8_t fish_scale_pad(float s) {
+  return (uint8_t)(clampf((s - FISH_SCALE_MIN) / FISH_SCALE_SPAN, 0.02f, 1.0f) * 255.0f + 0.5f);
+}
+// 体长上限：喂到这么大就不再长了。缸宽 480，150px 已经是缸里的大鱼。
+#define FISH_LEN_MAX 150.0f
+static inline float fish_len(float growth, float scale) { return (12.0f + growth * 29.0f) * scale; }
+static inline float fish_growth_max(float scale) { return (FISH_LEN_MAX / scale - 12.0f) / 29.0f; }
+
+static void say(const char *m, float secs) {
+  strncpy(s_msg, m, sizeof(s_msg) - 1);
+  s_msg[sizeof(s_msg) - 1] = 0;
+  s_msg_t = secs;
+}
+
+// ---------------- 存档 ----------------
+// 布局不能改，改了老存档全错位。hue1/hue2 是旧版的随机色相，现在按品种配色，用不上了，
+// 留着占位；stripe 那个字节改存品种号；pad 存体型系数。
+struct FishSave {
+  float hue1, hue2, growth, hunger, happy, depth;
+  uint8_t alive, ghost, kind, pad;
+};
+struct Save {
+  uint32_t magic;
+  uint32_t seq;  // 序号最大的槽位是最新存档
+  int32_t coins, light;
+  float water, tod;
+  FishSave f[MAX_FISH];
+};
+#define SAVE_MAGIC 0x43594653u
+
+// 存档写在裸 flash 上，不用 NVS。NVS 一次写 4–5ms、擦页 24–27ms，都超过帧末那 2.7ms 空档，
+// 写一次屏幕就撕一道横线；裸 flash 写 64 字节不到 1ms，所以切成小块，每块挑一个帧末空档写。
+// 区域用没被占用的 spiffs 分区开头 64KB，划成 128 个槽位：擦除只在槽位写满时做一次
+// （10 分钟存一次的话，21 小时才碰上）。
+#define SV_ADDR 0x610000u
+#define SV_REGION 0x10000u
+#define SV_SLOT 512u
+#define SV_CHUNK 64u
+#define SV_SLOTS (SV_REGION / SV_SLOT)
+static uint32_t s_sv_next = 0;
+static uint32_t s_sv_seq = 0;
+
+static void sv_wait_window() {
+  // 写 flash 会把非 IRAM 的中断屏蔽，屏幕中断一被推迟，DMA 拿不到数据就是横线。
+  // 等到帧末再写：之后还有 2 块扫描加垂直消隐，约 2.7ms 空档。
+  const int32_t safe_px = (int32_t)(SCR_W * SCR_H) - 2 * BB_LINES * SCR_W;
+  const uint32_t t0 = millis();
+  while (g_lcd_px < safe_px && millis() - t0 < 40) delay(1);
+}
+
+static void save_game() {
+  Save sv;
+  memset(&sv, 0, sizeof(sv));
+  sv.magic = SAVE_MAGIC;
+  sv.seq = ++s_sv_seq;
+  sv.coins = s_coins;
+  sv.light = ui_pack();
+  sv.water = s_water;
+  sv.tod = s_tod;
+  for (int i = 0; i < MAX_FISH; i++) {
+    const Fish *f = &s_fish[i];
+    sv.f[i].growth = f->growth;
+    sv.f[i].hunger = f->hunger;
+    sv.f[i].happy = f->happy;
+    sv.f[i].depth = f->depth;
+    sv.f[i].alive = f->alive;
+    sv.f[i].ghost = f->ghost;
+    sv.f[i].kind = f->kind;
+    sv.f[i].pad = fish_scale_pad(f->scale);
+  }
+  if (s_sv_next >= SV_SLOTS) {  // 槽位写满：整区擦一次，这个操作很长，21 小时才碰一次
+    esp_flash_erase_region(esp_flash_default_chip, SV_ADDR, SV_REGION);
+    s_sv_next = 0;
+  }
+  static uint8_t buf[SV_SLOT];
+  memset(buf, 0, sizeof(buf));
+  memcpy(buf, &sv, sizeof(sv));
+  const uint32_t addr = SV_ADDR + s_sv_next * SV_SLOT;
+  for (uint32_t off = 0; off < SV_SLOT; off += SV_CHUNK) {
+    sv_wait_window();
+    esp_flash_write(esp_flash_default_chip, buf + off, addr + off, SV_CHUNK);
+  }
+  s_sv_next++;
+}
+
+// 调试用：立刻存一次，并打出一共花了多久（分块写，每块等一个帧末空档）
+void game_save_now() {
+  const uint32_t t0 = millis();
+  save_game();
+  Serial.printf("[save] slot=%lu seq=%lu cost=%lums\n", (unsigned long)(s_sv_next - 1),
+                (unsigned long)s_sv_seq, (unsigned long)(millis() - t0));
+}
+
+// 调试用：擦掉裸存档区，让下次开机回到 NVS 老存档重新迁移
+void game_save_erase() {
+  esp_flash_erase_region(esp_flash_default_chip, SV_ADDR, SV_REGION);
+  s_sv_next = 0;
+  s_sv_seq = 0;
+  Serial.println("[save] erased");
+}
+
+static bool load_game() {
+  static uint8_t buf[SV_SLOT];
+  Save best;
+  bool found = false;
+  uint32_t best_slot = 0;
+  for (uint32_t i = 0; i < SV_SLOTS; i++) {
+    if (esp_flash_read(esp_flash_default_chip, buf, SV_ADDR + i * SV_SLOT, SV_SLOT) != ESP_OK) continue;
+    Save sv;
+    memcpy(&sv, buf, sizeof(sv));
+    if (sv.magic != SAVE_MAGIC) continue;
+    if (!found || sv.seq > best.seq) {
+      best = sv;
+      best_slot = i;
+      found = true;
+    }
+  }
+  if (!found) {  // 裸区没有存档：先试老格式（NVS 的 sv 键），迁过来
+    // 老结构没有 seq 字段，字段偏移和新结构不一样，必须按老结构读再逐字段搬
+    struct SaveLegacy {
+      uint32_t magic;
+      int32_t coins, light;
+      float water, tod;
+      FishSave f[MAX_FISH];
+    };
+    SaveLegacy old;
+    if (s_prefs.getBytes("sv", &old, sizeof(old)) != (int)sizeof(old)) return false;
+    if (old.magic != SAVE_MAGIC) return false;
+    best.magic = old.magic;
+    best.seq = 0;
+    best.coins = old.coins;
+    best.light = old.light;
+    best.water = old.water;
+    best.tod = old.tod;
+    memcpy(best.f, old.f, sizeof(best.f));
+    esp_flash_erase_region(esp_flash_default_chip, SV_ADDR, SV_REGION);  // 开机擦，屏幕还没启动
+    s_sv_next = 0;
+    s_sv_seq = 0;
+  } else {
+    s_sv_next = best_slot + 1;
+    s_sv_seq = best.seq;
+  }
+  s_coins = best.coins < 0 ? 0 : best.coins;
+  if (!ui_unpack(best.light)) {  // 老存档只有灯光档位：亮度和静音回 NVS 里读
+    s_light = best.light < 0 || best.light > 3 ? 0 : best.light;
+    load_ui();
+  }
+  s_water = clampf(best.water, 0, 100);
+  s_tod = best.tod - (int)best.tod;
+  int n_alive = 0;
+  for (int i = 0; i < MAX_FISH; i++)
+    if (best.f[i].alive) n_alive++;
+  Serial.printf("[load] %s slot=%lu seq=%lu coins=%ld alive=%d\n", found ? "raw" : "nvs-migrate",
+                (unsigned long)best_slot, (unsigned long)best.seq, (long)best.coins, n_alive);
+  for (int i = 0; i < MAX_FISH; i++) {
+    const FishSave *svf = &best.f[i];
+    Fish *f = &s_fish[i];
+    f->alive = svf->alive;
+    f->ghost = svf->ghost;
+    f->kind = svf->kind < FISH_KIND_N ? svf->kind : 0;
+    f->scale = fish_scale_of(svf->pad, i);
+    f->growth = clampf(svf->growth, 0, fish_growth_max(f->scale));
+    f->hunger = clampf(svf->hunger, 0, 100);
+    f->happy = clampf(svf->happy, 0, 100);
+    f->depth = clampf(svf->depth, 0.2f, 1.0f);
+  }
+  // 存盘槽位有 12 个，但同时存活的鱼只养得到 MAX_ALIVE 条（再多会超 DMA 窗口）。
+  // 老存档里可能存着更多，多的直接标成不在了。
+  int alive = 0;
+  for (int i = 0; i < MAX_FISH; i++) {
+    if (!s_fish[i].alive) continue;
+    if (alive++ >= MAX_ALIVE) s_fish[i].alive = 0;
+  }
+  return true;
+}
+
+// ---------------- 生成 ----------------
+static void spawn_fish(int i, bool offscreen) {
+  Fish *f = &s_fish[i];
+  memset(f, 0, sizeof(*f));
+  f->alive = 1;
+  f->kind = esp_random() % FISH_KIND_N;
+  f->growth = rnd(0.15f, 0.7f);
+  f->scale = FISH_SCALE_MIN + rnd(0, 1) * FISH_SCALE_SPAN;
+  f->len = fish_len(f->growth, f->scale);
+  f->depth = rnd(0.25f, 1.0f);
+  f->hunger = rnd(60, 100);
+  f->happy = 60;
+  f->phase = rnd(0, 6.28f);
+  f->y = rnd(110, 460);
+  f->tx = rnd(60, 420);
+  f->ty = rnd(100, 480);
+  f->t_next = s_time + rnd(1, 4);
+  f->food = -1;
+  if (offscreen) {
+    const bool left = esp_random() & 1;
+    f->x = left ? -80.0f : SCR_W + 80.0f;
+    f->heading = left ? 0.0f : 3.14159f;
+  } else {
+    f->x = rnd(90, 390);
+    f->heading = rnd(-0.4f, 0.4f);
+  }
+}
+
+static void bubble_add(float x, float y, int r) {
+  for (int i = 0; i < MAX_BUBBLE; i++) {
+    Bubble *b = &s_bub[i];
+    if (b->alive) continue;
+    b->alive = 1;
+    b->x = x;
+    b->y = y;
+    b->vy = -(46.0f + r * 14.0f);
+    b->ph = rnd(0, 6.28f);
+    b->r = (uint8_t)r;
+    return;
+  }
+}
+
+static void food_add(float x, float y) {
+  for (int i = 0; i < MAX_FOOD; i++) {
+    Food *f = &s_food[i];
+    if (f->alive) continue;
+    f->alive = 1;
+    f->x = x;
+    f->y = y;
+    f->vy = 30.0f + rnd(0, 10);
+    f->ph = rnd(0, 6.28f);
+    f->rest = 0;
+    return;
+  }
+}
+
+static void ripple_add(float x, float y) {
+  for (int i = 0; i < MAX_RIPPLE; i++) {
+    Ripple *r = &s_rip[i];
+    if (r->alive) continue;
+    r->alive = 1;
+    r->x = x;
+    r->y = y;
+    r->r = 4;
+    r->life = 1.0f;
+    return;
+  }
+}
+
+static void spark_add(float x, float y, int kind, int sz, uint16_t c, float life, float vy) {
+  for (int i = 0; i < MAX_SPARK; i++) {
+    Spark *s = &s_spk[i];
+    if (s->alive) continue;
+    s->alive = 1;
+    s->kind = (uint8_t)kind;
+    s->sz = (uint8_t)sz;
+    s->x = x;
+    s->y = y;
+    s->vy = vy;
+    s->life = life;
+    s->c = c;
+    return;
+  }
+}
+
+static int alive_count() {
+  int n = 0;
+  for (int i = 0; i < MAX_FISH; i++)
+    if (s_fish[i].alive) n++;
+  return n;
+}
+
+// ---------------- 初始化 ----------------
+void game_wipe_save() {
+  s_prefs.clear();
+  esp_restart();
+}
+
+void game_init() {
+  for (int i = 0; i < 64; i++) s_sin64[i] = (int8_t)(sinf((float)i * 6.2831853f / 64.0f) * 127.0f);
+
+  s_prefs.begin("cyberfish", false);
+  const bool has = load_game();
+
+  static const Plant PLANTS[MAX_PLANT] = {
+      {34, 118, 0.0f, 150, 0},  {78, 84, 1.3f, 165, 0},   {128, 96, 2.1f, 320, 2},
+      {196, 66, 0.7f, 140, 0},  {250, 100, 2.9f, 160, 0}, {300, 58, 1.9f, 200, 2},
+      {356, 112, 0.4f, 150, 0}, {420, 80, 2.4f, 170, 0},  {452, 40, 1.1f, 0, 1},
+      {12, 46, 0.2f, 0, 1},
+  };
+  memcpy(s_plant, PLANTS, sizeof(PLANTS));
+
+  for (int i = 0; i < MAX_PART; i++) {
+    s_part[i].x = rnd(10, 470);
+    s_part[i].y = rnd(70, 510);
+    s_part[i].vx = rnd(-7, 7);
+    s_part[i].vy = rnd(-5, 5);
+    s_part[i].ph = rnd(0, 6.28f);
+  }
+
+  if (!has) {
+    for (int i = 0; i < 5; i++) spawn_fish(i, true);
+    save_game();
+  } else {
+    for (int i = 0; i < MAX_FISH; i++) {
+      if (!s_fish[i].alive) continue;
+      s_fish[i].len = fish_len(s_fish[i].growth, s_fish[i].scale);
+      s_fish[i].x = rnd(90, 390);
+      s_fish[i].y = rnd(110, 460);
+      s_fish[i].tx = rnd(60, 420);
+      s_fish[i].ty = rnd(100, 480);
+      s_fish[i].t_next = s_time + rnd(1, 4);
+      s_fish[i].heading = rnd(-0.4f, 0.4f);
+      s_fish[i].phase = rnd(0, 6.28f);
+      s_fish[i].food = -1;
+    }
+    if (alive_count() == 0) spawn_fish(0, true);
+  }
+  for (int i = 0; i < MAX_FISH; i++) {
+    if (!s_fish[i].alive) continue;
+    Serial.printf("[fish] %d %s len=%.0f growth=%.2f scale=%.2f depth=%.2f\n", i,
+                  FISH_KINDS[s_fish[i].kind].name, s_fish[i].len, s_fish[i].growth, s_fish[i].scale,
+                  s_fish[i].depth);
+  }
+  s_light = 2;  // 开机固定从夜间开始；中途点「灯光」照样能切，下次开机回到夜间
+  pal_snap(&s_pal, PAL_NIGHT);
+  s_msg[0] = 0;
+}
+
+// 背光由 main.cpp 在画面稳定后渐亮，这里只管静音和给出亮度目标值
+void game_apply_mute() { buzzer_set_mute(s_mute); }
+
+uint8_t game_brightness() { return s_bright; }
+
+void game_toggle_mute() {
+  s_mute = !s_mute;
+  buzzer_set_mute(s_mute);
+  save_ui();
+}
+
+// ---------------- 玩法 ----------------
+static float nightness() {
+  if (s_light == 1) return 0.0f;
+  if (s_light == 2) return 1.0f;
+  if (s_light == 3) return 0.0f;
+  const float t = s_tod;
+  if (t < 0.55f) return 0.0f;
+  if (t < 0.66f) return (t - 0.55f) / 0.11f;
+  if (t < 0.92f) return 1.0f;
+  return 1.0f - (t - 0.92f) / 0.08f;
+}
+
+// 调试用：读/改一天里的时刻（0..1）。黄昏从 0.55 开始，渐变 26 秒
+float game_tod() { return s_tod; }
+float game_night() { return nightness(); }
+void game_set_tod(float t) { s_tod = t - (int)t; }
+
+// 调试用：把活着的鱼的品种全部重新随机
+void game_debug_roll_kind() {
+  for (int i = 0; i < MAX_FISH; i++)
+    if (s_fish[i].alive) s_fish[i].kind = esp_random() % FISH_KIND_N;
+}
+
+// 调试用：把指定槽位的鱼设成指定体长（不用真喂），用来测多大的鱼会超 DMA 窗口。
+// which < 0 表示活着的全设。
+void game_debug_set_len(int which, float len) {
+  for (int i = 0; i < MAX_FISH; i++) {
+    if (!s_fish[i].alive || (which >= 0 && i != which)) continue;
+    s_fish[i].growth = (len / s_fish[i].scale - 12.0f) / 29.0f;
+    if (s_fish[i].growth < 0) s_fish[i].growth = 0;
+    s_fish[i].len = fish_len(s_fish[i].growth, s_fish[i].scale);
+  }
+}
+
+// ---------------- 鱼缸当乐器 ----------------
+// 五声音阶（C D E G A）十个音，从低到高。最高 880Hz：再高半周期就短到 I2C 翻转的延迟
+// 吃不消，听起来会发刺。
+static const uint16_t PENTA[10] = {262, 294, 330, 392, 440, 523, 587, 659, 784, 880};
+// 每条鱼有自己的音：体型越小越高。喂食、点它都唱这个音，喂得巧就是一串旋律。
+static int fish_note(const Fish *f) {
+  int idx = 9 - (int)((f->len - 9.0f) * 9.0f / (FISH_LEN_MAX - 9.0f));
+  if (idx < 0) idx = 0;
+  if (idx > 9) idx = 9;
+  return PENTA[idx];
+}
+
+static void eat(int i, int k) {
+  Fish *f = &s_fish[i];
+  const float fx = s_food[k].x, fy = s_food[k].y;
+  s_food[k].alive = 0;
+  if (f->ghost) {
+    f->ghost = 0;
+    f->ghost_t = 0;
+    f->hunger = 60;
+    say("复活", 2.5f);
+    buzzer_sfx(SFX_REVIVE);
+  } else {
+    f->hunger = fminf(100.0f, f->hunger + 22.0f);
+    f->happy = fminf(100.0f, f->happy + 8.0f);
+    const float g = fminf(fish_growth_max(f->scale), f->growth + 0.05f);
+    if ((int)(g * 5) != (int)(f->growth * 5)) {
+      say("成长", 2.0f);
+      buzzer_sfx(SFX_LEVEL);
+    }
+    f->growth = g;
+    f->len = fish_len(g, f->scale);
+    f->flash = 1.0f;
+    s_coins++;
+    buzzer_note(fish_note(f), 110);
+  }
+  for (int s = 0; s < 3; s++)
+    spark_add(fx + rnd(-8, 8), fy + rnd(-8, 8), 0, 2, COL_SPARK, 0.35f, -20.0f);
+}
+
+static void do_button(int id) {
+  s_btn_flash[id] = 0.28f;
+  buzzer_sfx(SFX_BTN);
+  if (id == 3) {  // 设置：展开/收起面板
+    s_settings = !s_settings;
+    s_drag = false;
+    return;
+  }
+  if (id == 1) {
+    s_light = (s_light + 1) % 4;
+    return;
+  }
+  if (s_coins < BTN_COST[id]) {
+    say("金币不足", 2.0f);
+    buzzer_sfx(SFX_ALERT);
+    return;
+  }
+  if (id == 2 && alive_count() >= MAX_ALIVE) {
+    say("鱼缸已满", 2.0f);
+    return;
+  }
+  s_coins -= BTN_COST[id];
+  if (id == 0) {
+    s_water = 100;
+    s_wave = 3.0f;
+    say("水已换好", 2.5f);
+    buzzer_sfx(SFX_WATER);
+    for (int k = 0; k < 12; k++) bubble_add(rnd(30, 450), rnd(300, 520), 1 + esp_random() % 3);
+  } else {
+    for (int i = 0; i < MAX_FISH; i++) {
+      if (s_fish[i].alive) continue;
+      spawn_fish(i, false);
+      spark_add(s_fish[i].x - 4, s_fish[i].y - 10, 1, 2, COL_HEART, 1.4f, -26.0f);
+      break;
+    }
+    say("新鱼诞生", 3.0f);
+    buzzer_sfx(SFX_ODE);
+  }
+}
+
+void game_touch_down(int x, int y) {
+  if (y >= BOT_HUD_Y) {
+    do_button(x / 120);
+    return;
+  }
+  if (s_settings) {
+    if (y < SET_Y0) {  // 点面板外面：收起
+      s_settings = false;
+      s_drag = false;
+    } else if (y < SET_ROW2) {  // 亮度滑块
+      s_drag = true;
+      bright_from_x(x);
+    } else {  // 声音开关
+      s_mute = !s_mute;
+      buzzer_set_mute(s_mute);
+      save_ui();
+      if (!s_mute) buzzer_sfx(SFX_BTN);
+    }
+    return;
+  }
+  if (y < TOP_HUD_H || !s_live) return;
+  s_finger = true;
+  s_finger_t = 0;
+  s_finger_x = x;
+  s_finger_y = y;
+  ripple_add(x, y);
+
+  int hit = -1;
+  float best = 30.0f * 30.0f;
+  for (int i = 0; i < MAX_FISH; i++) {
+    if (!s_fish[i].alive) continue;
+    const float dx = s_fish[i].x - x, dy = s_fish[i].y - y;
+    const float d2 = dx * dx + dy * dy;
+    if (d2 < best) {
+      best = d2;
+      hit = i;
+    }
+  }
+  if (hit >= 0) {
+    Fish *f = &s_fish[hit];
+    if (f->ghost) {
+      if (s_coins >= 15) {
+        s_coins -= 15;
+        f->ghost = 0;
+        f->ghost_t = 0;
+        f->hunger = 55;
+        f->flash = 1.0f;
+        say("复活", 2.5f);
+        buzzer_sfx(SFX_REVIVE);
+      } else {
+        say("金币不足", 2.0f);
+        buzzer_sfx(SFX_ALERT);
+      }
+    } else {
+      f->happy = fminf(100.0f, f->happy + 20.0f);
+      f->flash = 1.0f;
+      buzzer_note(fish_note(f), 140);
+    }
+    spark_add(f->x - 4, f->y - 14, 1, 2, COL_HEART, 1.3f, -28.0f);
+    return;
+  }
+
+  // 点水面：按横向位置弹一个音，左低右高。撒鱼食照旧。
+  buzzer_note(PENTA[x * 10 / SCR_W], 110);
+  for (int k = 0; k < 3; k++) food_add(x + rnd(-10, 10), y + rnd(-6, 6));
+  for (int i = 0; i < MAX_FISH; i++) {
+    if (!s_fish[i].alive) continue;
+    const float dx = s_fish[i].x - x, dy = s_fish[i].y - y;
+    if (dx * dx + dy * dy < 130.0f * 130.0f) s_fish[i].scare = 0.4f;
+  }
+}
+
+void game_touch_move(int x, int y) {
+  if (s_drag) {
+    bright_from_x(x);
+    return;
+  }
+  if (y >= BOT_HUD_Y || y < TOP_HUD_H || !s_live) {
+    s_finger = false;
+    return;
+  }
+  s_finger = true;
+  s_finger_x = x;
+  s_finger_y = y;
+  if ((esp_random() & 7) == 0) bubble_add(x + rnd(-6, 6), y + rnd(-4, 8), 1 + (esp_random() & 1));
+}
+
+void game_touch_up() {
+  if (s_drag) {
+    s_drag = false;
+    save_ui();
+  }
+  s_finger = false;
+}
+
+void game_shake(float strength) {
+  if (!s_live) return;
+  s_wave = 4.5f;
+  buzzer_sfx(SFX_SHAKE);
+  for (int i = 0; i < MAX_FISH; i++) {
+    if (!s_fish[i].alive) continue;
+    s_fish[i].vx += rnd(-220, 220) * strength;
+    s_fish[i].vy += rnd(-140, 140) * strength;
+    s_fish[i].scare = 0.5f;
+  }
+  for (int k = 0; k < 10; k++) bubble_add(rnd(30, 450), rnd(300, 520), 1 + esp_random() % 3);
+  s_water -= 1.5f;
+}
+
+int game_fish_alive() { return alive_count(); }
+
+// ---------------- 仿真 ----------------
+static void update_fish(float dt, float night) {
+  for (int i = 0; i < MAX_FISH; i++) {
+    Fish *f = &s_fish[i];
+    if (!f->alive) continue;
+    f->age += dt;
+    if (f->flash > 0) f->flash -= dt * 3.0f;
+    if (f->scare > 0) f->scare -= dt;
+
+    f->hunger -= dt * 0.14f * (s_water < 20 ? 2.0f : 1.0f);
+    if (f->hunger < 0) f->hunger = 0;
+    if (f->hunger <= 0.0f && !f->ghost) {
+      f->ghost_t += dt;
+      if (f->ghost_t > 18.0f) {
+        f->ghost = 1;
+        say("变成幽灵", 3.0f);
+        buzzer_sfx(SFX_DIE);
+      }
+    } else if (f->ghost_t > 0) {
+      f->ghost_t -= dt * 2.0f;
+    }
+
+    f->food = -1;
+    if (!f->ghost) {
+      float best = 240.0f * 240.0f;
+      for (int k = 0; k < MAX_FOOD; k++) {
+        if (!s_food[k].alive) continue;
+        const float dx = s_food[k].x - f->x, dy = s_food[k].y - f->y;
+        const float d2 = dx * dx + dy * dy;
+        if (d2 < best) {
+          best = d2;
+          f->food = k;
+        }
+      }
+    } else {
+      for (int k = 0; k < MAX_FOOD; k++) {  // 幽灵鱼：食物漂到嘴边才吃
+        if (!s_food[k].alive) continue;
+        const float dx = s_food[k].x - f->x, dy = s_food[k].y - f->y;
+        if (dx * dx + dy * dy < 40.0f * 40.0f) {
+          eat(i, k);
+          break;
+        }
+      }
+    }
+
+    if (f->food >= 0) {
+      f->tx = s_food[f->food].x;
+      f->ty = s_food[f->food].y;
+    } else if (s_finger && s_finger_t > 0.6f && !f->ghost) {
+      f->tx = (float)s_finger_x;
+      f->ty = (float)s_finger_y + 26.0f;
+    } else if (s_time > f->t_next ||
+               (fabsf(f->tx - f->x) < 34.0f && fabsf(f->ty - f->y) < 34.0f)) {
+      f->tx = rnd(50, 430);
+      f->ty = rnd(90, 490);
+      f->t_next = s_time + rnd(3, 8);
+    }
+
+    const float dx = f->tx - f->x, dy = f->ty - f->y;
+    const float d = sqrtf(dx * dx + dy * dy) + 0.001f;
+    float sp = f->ghost ? 16.0f : (f->food >= 0 ? 150.0f : 38.0f + 30.0f * f->depth);
+    if (f->scare > 0) sp = 300.0f;
+    sp *= 1.0f - 0.45f * night;
+    float ax = dx / d * sp, ay = dy / d * sp;
+
+    for (int j = 0; j < MAX_FISH; j++) {
+      if (j == i || !s_fish[j].alive) continue;
+      const float ddx = f->x - s_fish[j].x, ddy = f->y - s_fish[j].y;
+      const float dd = ddx * ddx + ddy * ddy;
+      if (dd < 3600.0f && dd > 1.0f) {
+        const float dn = sqrtf(dd);
+        const float k = (60.0f - dn) / 60.0f * 90.0f;
+        ax += ddx / dn * k;
+        ay += ddy / dn * k;
+      }
+    }
+    if (f->x < 34) ax += (34 - f->x) * 4.0f;
+    if (f->x > SCR_W - 34) ax -= (f->x - (SCR_W - 34)) * 4.0f;
+    if (f->y < 84) ay += (84 - f->y) * 4.0f;
+    if (f->y > 500) ay -= (f->y - 500) * 4.0f;
+
+    const float k = 1.0f - expf(-dt * (f->scare > 0 ? 8.0f : 2.6f));
+    f->vx += (ax - f->vx) * k;
+    f->vy += (ay - f->vy) * k;
+    f->x += f->vx * dt;
+    f->y += f->vy * dt;
+
+    const float v = sqrtf(f->vx * f->vx + f->vy * f->vy);
+    if (v > 8.0f) {
+      float dh = atan2f(f->vy, f->vx) - f->heading;
+      while (dh > 3.14159f) dh -= 6.28318f;
+      while (dh < -3.14159f) dh += 6.28318f;
+      f->heading += dh * (1.0f - expf(-dt * 7.0f));
+    }
+    f->phase += dt * (3.2f + v * 0.055f);
+
+    if (f->food >= 0 && s_food[f->food].alive) {
+      const float hx = f->x + cosf(f->heading) * f->len * 0.42f;
+      const float hy = f->y + sinf(f->heading) * f->len * 0.42f;
+      const float ddx = hx - s_food[f->food].x, ddy = hy - s_food[f->food].y;
+      if (ddx * ddx + ddy * ddy < 256.0f) eat(i, f->food);
+    }
+
+    if (!f->ghost && (esp_random() & 1023) == 0)
+      bubble_add(f->x + cosf(f->heading) * f->len * 0.45f, f->y - 4, 1);
+  }
+}
+
+static void update_world(float dt) {
+  for (int i = 0; i < 3; i++) {
+    s_emit_t[i] -= dt;
+    if (s_emit_t[i] <= 0) {
+      s_emit_t[i] = rnd(0.25f, 0.8f);
+      bubble_add(EMIT_X[i] + rnd(-6, 6), render_sand_top((int)EMIT_X[i]) - 6, 1 + esp_random() % 3);
+    }
+  }
+  for (int i = 0; i < MAX_BUBBLE; i++) {
+    Bubble *b = &s_bub[i];
+    if (!b->alive) continue;
+    b->ph += dt * 5.0f;
+    b->y += b->vy * dt;
+    b->x += sinf(b->ph) * 0.5f;
+    if (b->y < s_water_y + 6.0f) b->alive = 0;
+  }
+  for (int i = 0; i < MAX_FOOD; i++) {
+    Food *f = &s_food[i];
+    if (!f->alive) continue;
+    const float floor = render_sand_top((int)clampf(f->x, 0, SCR_W - 1)) - 5.0f;
+    if (f->y < floor) {
+      f->ph += dt * 3.0f;
+      f->y += f->vy * dt;
+      f->x += sinf(f->ph) * 0.35f;
+    } else {
+      f->rest += dt;
+      if (f->rest > 20.0f) {
+        f->alive = 0;
+        s_water -= 3.0f;
+      }
+    }
+  }
+  for (int i = 0; i < MAX_PART; i++) {
+    Part *p = &s_part[i];
+    p->x += p->vx * dt;
+    p->y += p->vy * dt;
+    if (p->x < 8) p->x = 472;
+    if (p->x > 472) p->x = 8;
+    if (p->y < 70) p->y = 510;
+    if (p->y > 510) p->y = 70;
+  }
+  for (int i = 0; i < MAX_RIPPLE; i++) {
+    Ripple *r = &s_rip[i];
+    if (!r->alive) continue;
+    r->r += 170.0f * dt;
+    r->life -= dt / 0.6f;
+    if (r->life <= 0) r->alive = 0;
+  }
+  for (int i = 0; i < MAX_SPARK; i++) {
+    Spark *s = &s_spk[i];
+    if (!s->alive) continue;
+    s->y += s->vy * dt;
+    s->life -= dt;
+    if (s->life <= 0) s->alive = 0;
+  }
+}
+
+static void update_stats(float dt) {
+  s_water -= dt * 0.06f;
+  if (s_water < 0) s_water = 0;
+  const float m = (100.0f - s_water) / 100.0f;
+  s_murk = m * m;
+
+  s_coin_t += dt;
+  if (s_coin_t > 12.0f) {
+    s_coin_t = 0;
+    for (int i = 0; i < MAX_FISH; i++) {
+      const Fish *f = &s_fish[i];
+      if (f->alive && !f->ghost && f->hunger > 35 && s_water > 35) s_coins++;
+    }
+  }
+
+  s_alert_t -= dt;
+  if (s_alert_t <= 0) {
+    int hungry = 0, ghost = 0;
+    for (int i = 0; i < MAX_FISH; i++) {
+      if (!s_fish[i].alive) continue;
+      if (s_fish[i].ghost) ghost++;
+      else if (s_fish[i].hunger < 25) hungry++;
+    }
+    if (ghost) {
+      say("变成幽灵", 3.0f);
+      s_alert_t = 14;
+    } else if (s_water < 30) {
+      say("水该换了", 3.0f);
+      buzzer_sfx(SFX_ALERT);
+      s_alert_t = 16;
+    } else if (hungry) {
+      say("鱼饿了", 3.0f);
+      buzzer_sfx(SFX_ALERT);
+      s_alert_t = 16;
+    } else {
+      s_alert_t = 2;
+    }
+  }
+
+  s_save_t += dt;
+  // 写 NVS 一次 4–5ms，擦页要 24–27ms，而帧末能躲的空档只有 2.7ms，躲不掉就会撕一道横线。
+  // 所以自动存档拉长到 10 分钟：撕裂从每 20 秒一次降到每 10 分钟一次，擦页从每 3 分钟降到每 30 分钟。
+  // 彻底解决要换掉 NVS（开机擦好专用 flash 区，运行期只做短写入）。
+  if (s_save_t > 600.0f) {
+    s_save_t = 0;
+    save_game();
+  }
+}
+
+void game_update(float dt) {
+  s_time += dt;
+  s_boot += dt;
+
+  // ---- 开机：黑屏 → 标题 → 注水 → 鱼游进来 ----
+  if (s_stage == 0 && s_boot > 0.5f) {
+    s_stage = 1;
+    say("系统启动", 1.2f);
+    buzzer_sfx(SFX_BOOT);
+  } else if (s_stage == 1 && s_boot > 1.3f) {
+    s_stage = 2;
+    say("正在注水", 2.2f);
+    buzzer_sfx(SFX_WATER);
+  } else if (s_stage == 2 && s_boot > 3.5f) {
+    s_stage = 3;
+    s_live = true;
+    say("点击水面投喂", 4.0f);
+  } else if (s_stage == 3 && s_boot > 4.2f) {
+    s_stage = 4;
+    s_hud = true;
+  } else if (s_stage == 4 && s_boot > 9.0f) {
+    s_stage = 5;
+    say("摇晃设备", 3.5f);
+  }
+
+  if (s_boot < 1.3f) {
+    s_water_y = WATER_EMPTY;
+  } else if (s_boot < 3.5f) {
+    const float u = (s_boot - 1.3f) / 2.2f;
+    s_water_y = WATER_EMPTY + (WATER_FULL - WATER_EMPTY) * (1.0f - (1.0f - u) * (1.0f - u));
+    s_wave = 2.2f;
+    s_ray_gain = u * 0.25f;
+  } else {
+    s_water_y = WATER_FULL;
+    s_ray_gain = fminf(1.0f, s_ray_gain + dt * 0.8f);
+  }
+  s_wave += (1.0f - s_wave) * (1.0f - expf(-dt * 1.4f));
+
+  s_tod += dt / 240.0f;
+  if (s_tod >= 1.0f) s_tod -= 1.0f;
+  const float night = nightness();
+  if (s_light == 0 && s_live) {
+    if (night > 0.9f && s_night_prev <= 0.9f) say("晚安", 3.0f);
+    if (night < 0.1f && s_night_prev >= 0.1f) say("早安", 3.0f);
+  }
+  s_night_prev = night;
+
+  const Pal target = s_light == 3 ? PAL_NEON : pal_blend(PAL_DAY, PAL_NIGHT, (int)(night * 256));
+  pal_ease(&s_pal, target, 1.0f - expf(-dt * 2.2f));
+
+  if (s_finger) s_finger_t += dt;
+  if (s_msg_t > 0) s_msg_t -= dt;
+  for (int i = 0; i < 4; i++)
+    if (s_btn_flash[i] > 0) s_btn_flash[i] -= dt;
+
+  if (s_live) {
+    update_fish(dt, night);
+    update_world(dt);
+    update_stats(dt);
+  }
+  // 亮度/静音改过就立刻存一次：裸存档分块写，每块等帧末空档，不会把屏幕中断推迟
+  if (s_ui_dirty) {
+    s_ui_dirty = false;
+    save_game();
+  }
+}
+
+// ---------------- 压快照 ----------------
+static void bin_add(Snapshot *s, int y0, int y1, int type, int idx) {
+  if (y1 < y0) return;
+  // ISR 直接拷 HUD 缓存的是 y 0..47 和 y 608..639，其余走实时路径。跨在这两条线上的图元
+  // 会被劈成两半：缓存那半 8Hz、实时那半 43Hz，点一下内容一变就闪。
+  if ((y0 < HUD_CACHE_Y1 && y1 >= HUD_CACHE_Y1) || (y0 < HUD_CACHE_Y2 && y1 >= HUD_CACHE_Y2))
+    s_hud_straddle++;
+  int b0 = y0 / BB_LINES, b1 = y1 / BB_LINES;
+  if (b0 < 0) b0 = 0;
+  if (b1 > NBLOCKS - 1) b1 = NBLOCKS - 1;
+  for (int b = b0; b <= b1; b++) {
+    if (s->bin_n[b] < BIN_CAP) s->bin[b][s->bin_n[b]++] = (uint16_t)((type << 8) | idx);
+    else render_bin_overflow_inc();
+  }
+}
+
+static void text_put(Snapshot *s, int x, int y, uint16_t col, int scale, const char *utf8,
+                     bool center) {
+  const int slot = s->ntext;
+  if (slot >= MAX_TEXT) return;
+  Cached *c = &s_txt[slot];
+  if (strncmp(c->key, utf8, sizeof(c->key) - 1) != 0) {
+    strncpy(c->key, utf8, sizeof(c->key) - 1);
+    c->key[sizeof(c->key) - 1] = 0;
+    int n = 0, w = 0;
+    for (const char *p = utf8; *p && n < 20;) {
+      int len = 1;
+      if ((*p & 0x80) == 0) len = 1;
+      else if ((*p & 0xE0) == 0xC0) len = 2;
+      else if ((*p & 0xF0) == 0xE0) len = 3;
+      else len = 4;
+      int g = render_glyph_find(p, len);
+      if (g < 0) g = 0;
+      c->t.g[n++] = (uint8_t)g;
+      w += render_glyph_adv(g) * scale;
+      p += len;
+    }
+    c->t.n = (uint8_t)n;
+    c->w = w;
+  }
+  c->t.x = (int16_t)(center ? x - c->w / 2 : x);
+  c->t.y = (int16_t)y;
+  c->t.col = col;
+  c->t.scale = (uint8_t)scale;
+  s->text[slot] = c->t;
+  bin_add(s, y, y + GLYPH_CELL_H * scale, P_TEXT, slot);
+  s->ntext++;
+}
+
+static void bar_put(Snapshot *s, int x, int y, int w, int h, int pct, uint16_t fill, uint16_t back) {
+  if (s->nbar >= MAX_BAR) return;
+  BarSnap *b = &s->bar[s->nbar];
+  b->x = (int16_t)x;
+  b->y = (int16_t)y;
+  b->w = (int16_t)w;
+  b->h = (int16_t)h;
+  b->cfill = fill;
+  b->cback = back;
+  b->pct = (uint8_t)(pct < 0 ? 0 : (pct > 100 ? 100 : pct));
+  bin_add(s, y - 1, y + h, P_BAR, s->nbar);
+  s->nbar++;
+}
+
+static void build_plant(Snapshot *s, int i, float wave) {
+  const Plant *p = &s_plant[i];
+  PlantSnap *o = &s->plant[s->nplant];
+  const float base = render_sand_top((int)clampf(p->x, 0, SCR_W - 1));
+  int y0 = 32767, y1 = -32768;
+  for (int k = 0; k < PLANT_SEG; k++) {
+    const float u = (float)k / (float)(PLANT_SEG - 1);
+    float x, y, r;
+    if (p->kind == 1) {  // 石头：横向一串圆盘
+      x = p->x - 24.0f + 48.0f * u;
+      y = base + 6.0f - 10.0f * sinf(u * 3.14159f);
+      r = 5.0f + 9.0f * sinf(u * 3.14159f);
+    } else {
+      const float sway = sinf(s_time * 0.9f + p->ph + u * 1.8f) * p->h * 0.11f * u * u * wave;
+      x = p->x + sway;
+      y = base + 4.0f - u * p->h;
+      // 半径按节距取，保证相邻圆盘始终重叠——不重叠就会画成一串散点
+      const float sp = p->h / (float)(PLANT_SEG - 1);
+      r = sp * (p->kind == 2 ? 0.92f - 0.16f * u : 0.78f - 0.12f * u);
+    }
+    o->sx[k] = (int16_t)(x + 0.5f);
+    o->sy[k] = (int16_t)(y + 0.5f);
+    o->sr[k] = (uint8_t)(r < 1 ? 1 : r);
+    if (o->sy[k] - o->sr[k] - 3 < y0) y0 = o->sy[k] - o->sr[k] - 3;
+    if (o->sy[k] + o->sr[k] + 3 > y1) y1 = o->sy[k] + o->sr[k] + 3;
+  }
+  if (p->kind == 1) {
+    o->cbody = rgb565(52, 56, 74);
+    o->crim = rgb565(84, 92, 116);
+    o->chi = rgb565(112, 122, 152);
+    o->glow = 0;
+    o->cglow = 0;
+  } else {
+    o->cbody = hsv565(p->hue, 0.72f, 0.72f);
+    o->crim = hsv565(p->hue, 0.5f, 1.0f);
+    o->chi = hsv565(p->hue, 0.3f, 1.0f);
+    o->glow = p->kind == 2 ? 2 : 0;
+    o->cglow = dim565(o->cbody, 70);
+  }
+  if (y0 < (int)s_water_y + 6) y0 = (int)s_water_y + 6;  // 注水时只画泡在水里的部分
+  if (y0 > y1) return;
+  o->y0 = (int16_t)y0;
+  o->y1 = (int16_t)y1;
+  if (!render_bake_plant(s, o)) return;
+  bin_add(s, y0, y1, P_PLANT, s->nplant);
+  s->nplant++;
+}
+
+static void build_fish(Snapshot *s, Fish *f) {
+  FishSnap *o = &s->fish[s->nfish];
+  const float L = f->len;
+  const float dirx = cosf(f->heading), diry = sinf(f->heading);
+  float nx = -diry, ny = dirx;
+  // 诊断：老规则是「ny > 0 就翻面」。鱼竖着游时 ny 在 0 附近抖，这个判定会一帧一个样。
+  if ((ny > 0) != (f->side_naive > 0)) s_side_flip++;
+  f->side_naive = ny > 0 ? 1 : -1;
+  // 背侧始终朝上：横着游时取朝上的那个垂线。但竖着游时两个垂线一个朝左一个朝右，
+  // 没有「朝上」可言，照老规则每帧重新判一次的话，背鳍、高光、眼睛会整条鱼左右翻，
+  // 看着就是闪。所以记住上一帧选了哪边，只有明显偏到另一边才换。
+  int8_t sgn = f->side ? f->side : 1;
+  if (ny * sgn > 0.25f) sgn = -sgn;
+  f->side = sgn;
+  const float ux = nx * sgn, uy = ny * sgn;
+  const float v = sqrtf(f->vx * f->vx + f->vy * f->vy);
+  const float swing = 0.55f + 0.45f * fminf(1.0f, v / 120.0f);
+  int y0 = 32767, y1 = -32768;
+
+  for (int k = 0; k < SPINE_N; k++) {
+    const float u = (float)k / (float)(SPINE_N - 1);
+    const float amp = L * (0.018f + 0.15f * u * u) * swing;
+    const float off = amp * sinf(f->phase - u * 2.6f);
+    const float along = L * (0.42f - 0.84f * u);
+    o->sx[k] = (int16_t)(f->x + dirx * along + nx * off + 0.5f);
+    o->sy[k] = (int16_t)(f->y + diry * along + ny * off + 0.5f);
+    int r = (int)(L * RADIUS[k] + 0.5f);
+    // 半弦长表只算到半径 63，外加 3px 光晕后下标不能超，所以半径封在 60
+    if (r < 1) r = 1;
+    if (r > 60) r = 60;
+    o->sr[k] = (uint8_t)r;
+    if (o->sy[k] - r - 4 < y0) y0 = o->sy[k] - r - 4;
+    if (o->sy[k] + r + 4 > y1) y1 = o->sy[k] + r + 4;
+  }
+
+  // 尾鳍：沿脊线末端方向再摆一下
+  float tdx = (float)(o->sx[9] - o->sx[8]), tdy = (float)(o->sy[9] - o->sy[8]);
+  const float tl = sqrtf(tdx * tdx + tdy * tdy) + 0.001f;
+  tdx /= tl;
+  tdy /= tl;
+  const float sw = 0.5f * sinf(f->phase - 3.2f);
+  const float cs = cosf(sw), sn = sinf(sw);
+  const float rx = tdx * cs - tdy * sn, ry = tdx * sn + tdy * cs;
+  const float px = -ry, py = rx;
+  o->fin[0][0][0] = o->sx[9];
+  o->fin[0][0][1] = o->sy[9];
+  o->fin[0][1][0] = (int16_t)(o->sx[9] + rx * L * 0.30f + px * L * 0.16f);
+  o->fin[0][1][1] = (int16_t)(o->sy[9] + ry * L * 0.30f + py * L * 0.16f);
+  o->fin[0][2][0] = (int16_t)(o->sx[9] + rx * L * 0.30f - px * L * 0.16f);
+  o->fin[0][2][1] = (int16_t)(o->sy[9] + ry * L * 0.30f - py * L * 0.16f);
+
+  // 背鳍
+  o->fin[1][0][0] = (int16_t)(o->sx[2] + ux * o->sr[2] * 0.7f);
+  o->fin[1][0][1] = (int16_t)(o->sy[2] + uy * o->sr[2] * 0.7f);
+  o->fin[1][1][0] = (int16_t)(o->sx[4] + ux * (o->sr[4] + L * 0.15f));
+  o->fin[1][1][1] = (int16_t)(o->sy[4] + uy * (o->sr[4] + L * 0.15f));
+  o->fin[1][2][0] = (int16_t)(o->sx[6] + ux * o->sr[6] * 0.7f);
+  o->fin[1][2][1] = (int16_t)(o->sy[6] + uy * o->sr[6] * 0.7f);
+
+  // 腹鳍：扑动
+  const float fl = 0.5f + 0.5f * sinf(f->phase * 1.4f);
+  o->fin[2][0][0] = (int16_t)(o->sx[2] - ux * o->sr[2] * 0.6f);
+  o->fin[2][0][1] = (int16_t)(o->sy[2] - uy * o->sr[2] * 0.6f);
+  o->fin[2][1][0] = (int16_t)(o->sx[3] - ux * (o->sr[3] * 0.6f + L * 0.11f * (0.4f + fl)));
+  o->fin[2][1][1] = (int16_t)(o->sy[3] - uy * (o->sr[3] * 0.6f + L * 0.11f * (0.4f + fl)));
+  o->fin[2][2][0] = (int16_t)(o->sx[4] - ux * o->sr[4] * 0.6f);
+  o->fin[2][2][1] = (int16_t)(o->sy[4] - uy * o->sr[4] * 0.6f);
+  for (int k = 0; k < 3; k++) {
+    for (int v2 = 0; v2 < 3; v2++) {
+      if (o->fin[k][v2][1] < y0) y0 = o->fin[k][v2][1];
+      if (o->fin[k][v2][1] > y1) y1 = o->fin[k][v2][1];
+    }
+    // 边的斜率预先算成 16.16 定点，ISR 里只做一次乘法
+    for (int e = 0; e < 3; e++) {
+      const int e2 = e == 2 ? 0 : e + 1;
+      const int ddx = o->fin[k][e2][0] - o->fin[k][e][0];
+      const int ddy = o->fin[k][e2][1] - o->fin[k][e][1];
+      o->fin_dx[k][e] = ddy ? (int32_t)(((float)ddx / (float)ddy) * 65536.0f) : 0;
+    }
+  }
+
+  const float er = L * 0.042f;
+  o->ex = (int16_t)(o->sx[1] + ux * o->sr[1] * 0.30f + dirx * L * 0.02f);
+  o->ey = (int16_t)(o->sy[1] + uy * o->sr[1] * 0.30f + diry * L * 0.02f);
+  {
+    // 9px 的小鱼只够画一个 1px 的眼点；再大就至少 2px，不然看不见
+    const int emin = L < 20.0f ? 1 : 2;
+    int e = (int)er;
+    if (e < emin) e = emin;
+    if (e > 63) e = 63;  // 半弦长表的下标上限
+    o->er = (uint8_t)e;
+  }
+  // 描边跟着体长走：9px 的鱼半径才 1px，描边会把整个身体吃光，所以不描
+  o->rim = L < 16.0f ? 0 : (L < 50.0f ? 1 : (L < 110.0f ? 2 : 3));
+  o->glow = (uint8_t)(L < 24.0f ? 0 : (f->depth > 0.55f ? 3 : (f->depth > 0.35f ? 2 : 0)));
+  o->nfin = 3;
+  o->ghost = f->ghost;
+
+  // ---- 颜色 ----
+  const FishKind &kd = FISH_KINDS[f->kind];
+  const uint16_t band_mask = FISH_BAND_MASK[f->kind];
+  for (int k = 0; k < SPINE_N; k++) {
+    uint16_t c = lerp565(kd.body0, kd.body1, (k * 256) / (SPINE_N - 1));
+    if (band_mask & (1 << k)) c = kd.band;
+    o->pal[FP_DISC + k] = c;
+  }
+  o->pal[FP_RIM] = kd.rim;
+  o->pal[FP_HI] = kd.hi;
+  for (int k = 0; k < 3; k++) o->pal[FP_FIN + k] = kd.fin[k];
+  o->pal[FP_GLOW] = dim565(kd.body0, 90);
+  o->pal[FP_EYE] = COL_WHITE;
+  o->pal[FP_PUPIL] = rgb565(8, 12, 28);
+  if (f->flash > 0) {
+    const int t = (int)(fminf(1.0f, f->flash) * 150.0f);
+    for (int k = 0; k < SPINE_N; k++) o->pal[FP_DISC + k] = lerp565(o->pal[FP_DISC + k], COL_WHITE, t);
+  }
+  const int tint = (int)((1.0f - f->depth) * 70.0f);
+  if (tint > 0) {
+    const int yy = (int)clampf(f->y, 0, SCR_H - 1);
+    const uint16_t water = s->rowcol[yy];
+    for (int k = 0; k < SPINE_N; k++) o->pal[FP_DISC + k] = lerp565(o->pal[FP_DISC + k], water, tint);
+    o->pal[FP_RIM] = lerp565(o->pal[FP_RIM], water, tint);
+    o->pal[FP_HI] = lerp565(o->pal[FP_HI], water, tint);
+    for (int k = 0; k < 3; k++) o->pal[FP_FIN + k] = lerp565(o->pal[FP_FIN + k], water, tint);
+    o->pal[FP_EYE] = lerp565(o->pal[FP_EYE], water, tint);
+  }
+  if (f->ghost) {
+    const uint16_t gc = rgb565(120, 255, 255);
+    // 鱼身要给一个明显比水亮的青色：原来的 rgb565(10,32,54) 和水色几乎一样，
+    // 整条鱼看着像只有一圈描边的空壳。
+    for (int k = 0; k < SPINE_N; k++) o->pal[FP_DISC + k] = rgb565(26, 92, 122);
+    o->pal[FP_RIM] = gc;
+    o->pal[FP_HI] = gc;
+    for (int k = 0; k < 3; k++) o->pal[FP_FIN + k] = rgb565(34, 96, 118);
+    o->pal[FP_GLOW] = rgb565(20, 72, 84);
+    o->pal[FP_EYE] = rgb565(190, 255, 255);
+    o->pal[FP_PUPIL] = rgb565(40, 120, 160);
+  }
+
+  if (y0 < (int)s_water_y + 4) y0 = (int)s_water_y + 4;
+  if (y0 > y1) return;
+  // 底部 HUD 条带从 608 行起是 ISR 直接拷缓存的，而缓存每秒只重画八次：
+  // 鱼身伸进去的话这一截只有 8fps，和上面 43fps 的部分错开，看着就是被横着切掉一条。
+  if (y1 >= HUD_CACHE_Y2) s_fish_in_hud++;
+  o->y0 = (int16_t)y0;
+  o->y1 = (int16_t)y1;
+  if (!render_bake_fish(s, o)) return;  // 段池放不下：这条鱼这一帧不画
+  bin_add(s, y0, y1, P_FISH, s->nfish);
+  // 诊断：分桶满了会把这格丢掉，鱼身上就缺一条横带。查一遍有没有漏掉的块。
+  const uint16_t tag = (uint16_t)((P_FISH << 8) | s->nfish);
+  for (int b = y0 / BB_LINES; b <= y1 / BB_LINES && b < NBLOCKS; b++) {
+    bool found = false;
+    for (int k = 0; k < s->bin_n[b]; k++)
+      if (s->bin[b][k] == tag) { found = true; break; }
+    if (!found) s_fish_band_missing++;
+  }
+  s->nfish++;
+}
+
+void game_build(Snapshot *s) {
+  const Pal &p = s_pal;
+
+  // ---- 水色 ----
+  // 渐变只跟调色板和浑浊度有关，而浑浊度是按秒级慢慢变的：
+  // 没必要每帧重算 640 行，把 ISR 的活儿（读同一片内存）挤掉。
+  // 表算一次存静态数组，每帧整块拷进当前快照——只在签名变化时写 s->rowcol 的话，
+  // 另一块快照会永远停在旧颜色上，两块缓冲一帧新一帧旧地交替，就是闪屏。
+  static uint16_t s_rowcol_tab[SCR_H];
+  const uint32_t rsig = (uint32_t)p.hud | ((uint32_t)p.wtop << 16) ^ ((uint32_t)p.wbot << 16) ^
+                        ((uint32_t)(s_murk * 200.0f) * 2654435761u);
+  if (rsig != s_rowcol_sig) {
+    s_rowcol_sig = rsig;
+    for (int y = 0; y < SCR_H; y++) {
+      uint16_t c;
+      if (y < TOP_HUD_H || y >= BOT_HUD_Y) {
+        c = p.hud;
+      } else {
+        int t = ((y - TANK_Y0) * 256) / (SAND_Y0 - TANK_Y0);
+        t = t < 0 ? 0 : (t > 256 ? 256 : t);
+        c = lerp565(p.wtop, p.wbot, t);
+        if (s_murk > 0.01f) c = lerp565(c, MURK, (int)(s_murk * 120.0f));
+      }
+      s_rowcol_tab[y] = c;
+    }
+  }
+  memcpy(s->rowcol, s_rowcol_tab, sizeof(s->rowcol));
+
+  // ---- 水面 ----
+  // 240 个采样点每帧各调两次 sinf，是 game_build 里最贵的一项；
+  // 换成定点查表（isin64 是 Q7，127 = 1.0），波形一样。
+  int smax = 0, smin = SCR_H;
+  const int ph1 = (int)(s_time * 17.32f);
+  const int ph2 = (int)(s_time * 24.43f);
+  const float amp = s_wave / 127.0f;
+  for (int x = 0; x < SURF_N; x++) {
+    const float w = (2.2f * isin64(x * 458 / 1000 + ph1) + 1.4f * isin64(x * 1750 / 1000 - ph2)) * amp;
+    int v = (int)(s_water_y + w + 0.5f);
+    if (v < 0) v = 0;
+    if (v > SCR_H) v = SCR_H;
+    s->surf[x] = (uint16_t)v;
+    if (v > smax) smax = v;
+    if (v < smin) smin = v;
+  }
+  s->surf_max = (uint16_t)(smax + 2);
+  s->surf_min = (uint16_t)smin;
+  // 每行的空气/水面亮线色段存表，ISR 不用再逐行扫 240 个采样点
+  {
+    int rows = (int)s->surf_max - (int)s->surf_min;
+    if (rows > SURF_ROWS) rows = SURF_ROWS;
+    for (int r = 0; r < rows; r++) {
+      const int y = (int)s->surf_min + r;
+      int n = 0, i = 0;
+      while (i < SURF_N) {
+        const int d = y - (int)s->surf[i];
+        const int cls = d < 0 ? 0 : (d <= 1 ? 1 : 2);
+        int i2 = i;
+        while (i2 + 1 < SURF_N) {
+          const int d2 = y - (int)s->surf[i2 + 1];
+          if ((d2 < 0 ? 0 : (d2 <= 1 ? 1 : 2)) != cls) break;
+          i2++;
+        }
+        if (cls != 2 && n < SURF_RUNS) {
+          s->surf_x0[r][n] = (uint8_t)i;
+          s->surf_x1[r][n] = (uint8_t)i2;
+          s->surf_air[r][n] = (uint8_t)(cls == 0);
+          n++;
+        }
+        i = i2 + 1;
+      }
+      s->surf_n[r] = (uint8_t)n;
+    }
+    for (int r = rows; r < SURF_ROWS; r++) s->surf_n[r] = 0;
+  }
+  s->surfcol = p.surf;
+  s->aircol = p.air;
+  s->sandcol = lerp565(p.sand, MURK, (int)(s_murk * 80.0f));
+
+  // ---- 光柱 ----
+  for (int i = 0; i < MAX_RAYS; i++) {
+    s->ray_cx[i] = (int16_t)(RAY_X[i] + 24.0f * sinf(s_time * 0.21f + i * 1.9f));
+    s->ray_hw[i] = (int16_t)(RAY_W[i] * (0.85f + 0.15f * sinf(s_time * 0.47f + i * 2.3f)));
+    s->ray_lv[i] = (uint8_t)(RAY_LV[i] * s_ray_gain);
+  }
+  s->ray_slant = (int16_t)(RAY_SLANT * 256.0f);
+  s->ray_grow = (int16_t)(RAY_GROW * 256.0f);
+  s->raycol = p.ray;
+  for (int b = 0; b < NBLOCKS; b++) {
+    const int g = 255 - (b * 190) / NBLOCKS;
+    s->gain_blk[b] = (uint8_t)(g * s_ray_gain);
+  }
+  s->scan = 0;
+
+  memset(s->bin_n, 0, sizeof(s->bin_n));
+  s->nfish = s->nbubble = s->nfood = s->nplant = s->npart = s->nripple = s->nspark = s->ntext = s->nbar = 0;
+  s->fspan_n = 0;
+
+  // ---- 涟漪 ----
+  for (int i = 0; i < MAX_RIPPLE; i++) {
+    const Ripple *r = &s_rip[i];
+    if (!r->alive) continue;
+    if (s->nripple >= MAX_RIPPLE) break;
+    RippleSnap *o = &s->ripple[s->nripple];
+    int rr = (int)r->r;
+    if (rr > RIPPLE_RMAX) rr = RIPPLE_RMAX;
+    if (rr < 1) rr = 1;
+    const int ro = rr + 2;
+    const int ri = rr - 2 > 0 ? rr - 2 : 0;
+    o->x = (int16_t)r->x;
+    o->y = (int16_t)r->y;
+    o->r = (int16_t)rr;
+    o->w = 2;
+    o->c = dim565(p.ray, (int)(r->life * 200.0f));
+    o->y0 = (int16_t)(o->y - ro);
+    o->rows = (uint8_t)(2 * ro + 1);
+    for (int d = 0; d <= 2 * ro; d++) {
+      const int dy = d - ro;
+      o->ho[d] = (uint8_t)render_isqrt(ro * ro - dy * dy);
+      o->hi[d] = (uint8_t)(dy >= -ri && dy <= ri ? render_isqrt(ri * ri - dy * dy) : 0);
+    }
+    bin_add(s, o->y0, o->y0 + o->rows - 1, P_RIPPLE, s->nripple);
+    s->nripple++;
+  }
+
+  // ---- 沙底：注水时只有被水淹到才画 ----
+  int sand_y0 = SAND_Y0;
+  if ((int)s_water_y > sand_y0) sand_y0 = (int)s_water_y;
+  bin_add(s, sand_y0, BOT_HUD_Y - 1, P_SAND, 0);
+
+  // ---- 水草 / 石头 ----
+  for (int i = 0; i < MAX_PLANT; i++) build_plant(s, i, s_wave);
+
+  if (s_live) {
+    // ---- 浮游粒子 ----
+    for (int i = 0; i < MAX_PART; i++) {
+      const Part *pt = &s_part[i];
+      if (pt->y < s_water_y + 8) continue;
+      if (s->npart >= MAX_PART) break;
+      PartSnap *o = &s->part[s->npart];
+      o->x = (int16_t)pt->x;
+      o->y = (int16_t)pt->y;
+      o->sz = 1;
+      o->c = dim565(p.ray, (int)(70.0f + 50.0f * sinf(s_time * 1.3f + pt->ph)));
+      bin_add(s, o->y, o->y + 1, P_PART, s->npart);
+      s->npart++;
+    }
+
+    // ---- 气泡 ----
+    const uint16_t bcol = lerp565(p.surf, COL_WHITE, 60);
+    for (int i = 0; i < MAX_BUBBLE; i++) {
+      const Bubble *b = &s_bub[i];
+      if (!b->alive || s->nbubble >= MAX_BUBBLE) continue;
+      BubbleSnap *o = &s->bubble[s->nbubble];
+      o->x = (int16_t)b->x;
+      o->y = (int16_t)b->y;
+      o->r = b->r;
+      o->c = bcol;
+      bin_add(s, o->y - b->r, o->y + b->r, P_BUBBLE, s->nbubble);
+      s->nbubble++;
+    }
+
+    // ---- 鱼：远的先画 ----
+    int order[MAX_FISH], n = 0;
+    for (int i = 0; i < MAX_FISH; i++)
+      if (s_fish[i].alive) order[n++] = i;
+    for (int a = 1; a < n; a++) {
+      const int key = order[a];
+      int b = a - 1;
+      while (b >= 0 && s_fish[order[b]].depth > s_fish[key].depth) {
+        order[b + 1] = order[b];
+        b--;
+      }
+      order[b + 1] = key;
+    }
+    for (int a = 0; a < n; a++) build_fish(s, &s_fish[order[a]]);
+
+    // ---- 饲料 ----
+    for (int i = 0; i < MAX_FOOD; i++) {
+      const Food *f = &s_food[i];
+      if (!f->alive || s->nfood >= MAX_FOOD) continue;
+      FoodSnap *o = &s->food[s->nfood];
+      o->x = (int16_t)f->x;
+      o->y = (int16_t)f->y;
+      o->r = 3;
+      o->c = rgb565(255, 176, 64);
+      bin_add(s, o->y - 3, o->y + 3, P_FOOD, s->nfood);
+      s->nfood++;
+    }
+
+    // ---- 闪光 / 爱心 ----
+    for (int i = 0; i < MAX_SPARK; i++) {
+      const Spark *sp = &s_spk[i];
+      if (!sp->alive || s->nspark >= MAX_SPARK) continue;
+      SparkSnap *o = &s->spark[s->nspark];
+      o->x = (int16_t)sp->x;
+      o->y = (int16_t)sp->y;
+      o->kind = sp->kind;
+      o->sz = sp->sz;
+      const int yy = (int)clampf(sp->y, 0, SCR_H - 1);
+      o->c = sp->kind == 1 ? lerp565(sp->c, s->rowcol[yy], (int)((1.0f - fminf(1.0f, sp->life)) * 220.0f))
+                           : sp->c;
+      bin_add(s, o->y - 8 * sp->sz, o->y + 8 * sp->sz, P_SPARK, s->nspark);
+      s->nspark++;
+    }
+  }
+
+  // ---- 标题（只在注水阶段）----
+  if (s_boot < 3.6f) {
+    text_put(s, 240, 205, COL_MSG, 3, "赛博鱼缸", true);
+    text_put(s, 240, 300, COL_DIM, 1, "CYBER AQUARIUM", true);
+    text_put(s, 240, 340, COL_GOLD, 1, s_msg_t > 0 ? s_msg : "", true);
+    for (int i = 0; i < 11; i++) text_put(s, 0, 0, 0, 1, "", false);
+    return;
+  }
+
+  // ---- HUD ----
+  if (!s_hud) {
+    text_put(s, 240, 26, COL_GOLD, 1, s_msg_t > 0 ? s_msg : "", true);
+    for (int i = 0; i < 13; i++) text_put(s, 0, 0, 0, 1, "", false);
+    return;
+  }
+
+  int hunger = 0, cnt = 0;
+  for (int i = 0; i < MAX_FISH; i++) {
+    if (!s_fish[i].alive) continue;
+    hunger += (int)s_fish[i].hunger;
+    cnt++;
+  }
+  if (cnt) hunger /= cnt;
+
+  bar_put(s, 62, 12, 100, 14, hunger, COL_HUNGER, COL_BARBACK);
+  bar_put(s, 232, 12, 100, 14, (int)s_water, COL_WATER, COL_BARBACK);
+  // 底栏同理：按钮原来在 y=602..633，跨在 608 这条线上（上面实时、下面缓存），
+  // 点一下按钮高亮，上半截先亮下半截后亮。挪到 609..639，全落在缓存的两块里。
+  for (int i = 0; i < 4; i++)
+    bar_put(s, i * 120 + 6, 609, 108, 30, 100, s_btn_flash[i] > 0 ? COL_BTN_HI : COL_BTN, COL_BTN);
+
+  char buf[32];
+  text_put(s, 10, 2, COL_LABEL, 1, "饥饿", false);
+  text_put(s, 176, 2, COL_LABEL, 1, "水质", false);
+  text_put(s, 336, 2, COL_LABEL, 1, "金币", false);
+  snprintf(buf, sizeof(buf), "%d", s_coins);
+  text_put(s, 384, 2, COL_GOLD, 1, buf, false);
+  for (int i = 0; i < 4; i++) text_put(s, i * 120 + 60, 612, COL_LABEL, 1, BTN_LABEL[i], true);
+
+  if (s_settings) {  // 设置面板盖住缸底，按钮栏留着好收面板
+    bar_put(s, 0, SET_Y0, 480, BOT_HUD_Y - SET_Y0, 100, COL_PANEL, COL_PANEL);
+    text_put(s, 16, SET_Y0 + SET_TXT_DY, COL_LABEL, 2, "亮度", false);
+    bar_put(s, SET_SL_X0, SET_Y0 + (SET_ROW2 - SET_Y0 - SET_SL_H) / 2, SET_SL_X1 - SET_SL_X0,
+            SET_SL_H, (s_bright - BRIGHT_MIN) * 100 / (BRIGHT_MAX - BRIGHT_MIN), COL_BTN_HI, COL_BTN);
+    snprintf(buf, sizeof(buf), "%d", s_bright);
+    text_put(s, 440, SET_Y0 + SET_TXT_DY, COL_MSG, 2, buf, true);
+    text_put(s, 16, SET_ROW2 + SET_TXT_DY, COL_LABEL, 2, "声音", false);
+    bar_put(s, SET_SL_X0, SET_ROW2 + (BOT_HUD_Y - SET_ROW2 - SET_SW_H) / 2, SET_SW_W, SET_SW_H,
+            s_mute ? 0 : 100, COL_BTN_HI, COL_BTN);
+    text_put(s, SET_SL_X0 + SET_SW_W / 2, SET_ROW2 + SET_TXT_DY, COL_MSG, 2,
+             s_mute ? "关" : "开", true);
+  }
+  // 顶部 HUD 只有前三块（y 0..47）是 ISR 直接拷缓存的，第 4 块走实时路径。
+  // 字格高 26，第二行原来放在 y=26，跨到 52——正好骑在 48 这条线上，
+  // 上面那截 8Hz、下面那截 43Hz，字被劈成两半，点一下出条消息就闪。
+  // 所以第二行压到 y=21，整个字格落在 21..47，全在缓存里。
+  text_put(s, 240, 21, COL_MSG, 1, s_msg_t > 0 ? s_msg : "", true);
+  snprintf(buf, sizeof(buf), "养鱼 %d 条", cnt);
+  text_put(s, 10, 21, COL_DIM, 1, buf, false);
+  text_put(s, 448, 21, COL_DIM, 1, LIGHT_LABEL[s_light], true);
+  for (int i = 0; i < 2; i++) text_put(s, 0, 0, 0, 1, "", false);
+}
+
+// HUD 条带的重建签名：按钮高亮要立刻生效，其余内容按 1/8 秒节流就够
+uint32_t game_hud_sig() {
+  uint32_t sig = (uint32_t)(s_time * 8.0f);
+  for (int i = 0; i < 4; i++)
+    if (s_btn_flash[i] > 0) sig |= 1u << (i + 4);
+  if (s_settings) sig |= 1u << 9;
+  sig |= (uint32_t)s_bright << 16 | (uint32_t)s_mute << 24;
+  return sig;
+}
+
+uint32_t game_fish_band_missing() { return s_fish_band_missing; }
+void game_fish_states() {
+  for (int i = 0; i < MAX_FISH; i++) {
+    const Fish &f = s_fish[i];
+    if (!f.alive) continue;
+    Serial.printf("[fishst] %d %s len=%.0f ghost=%d hunger=%.0f happy=%.0f age=%.0f\n", i,
+                  FISH_KINDS[f.kind].name, f.len, (int)f.ghost, f.hunger, f.happy, f.age);
+  }
+}
+uint32_t game_fish_in_hud() { return s_fish_in_hud; }
+uint32_t game_side_flip() { return s_side_flip; }
+uint32_t game_hud_straddle() { return s_hud_straddle; }
