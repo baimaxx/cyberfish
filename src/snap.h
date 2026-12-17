@@ -12,7 +12,7 @@
 #define MAX_FISH 12
 // 同时存活的鱼上限。存盘槽位有 12 个，但鱼全挤在同一块 16 行里时单块 ISR 会超 DMA 窗口，
 // 画面就会撕成横条，所以孵化到这里就停。
-#define MAX_ALIVE 8
+#define MAX_ALIVE 5
 #define SPINE_N 10
 // 鱼身每行的几何在主循环里就算好，ISR 只按表填色：单块里挤进几条鱼时不再超 DMA 窗口。
 // FISH_ROWS 要盖住体长上限 200px 的鱼竖着游时的包围盒（体长 + 尾鳍约 260 行）。
