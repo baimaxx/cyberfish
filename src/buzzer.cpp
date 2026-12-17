@@ -42,6 +42,17 @@ static volatile bool s_mute = true;  // 默认静音：要出声用串口 'M' �
 static volatile bool s_abort = false;      // 让正在响的音提前收尾
 static volatile bool s_note_pend = false;  // 有一个待弹的单音
 static volatile int s_note_hz = 0, s_note_ms = 0;
+static volatile bool s_bus_req = false;   // 主循环想在音符间隙借 I2C 总线
+static volatile bool s_bus_hold = false;  // 蜂鸣器任务已停在两个音之间，总线归主循环
+
+// 只在两次 tone 之间调用：主循环借总线时停一下，等它用完再接着响。
+// 停在音与音之间不占任何半周期，零点几毫秒的停顿听不出来。
+static void bus_gap() {
+  if (!s_bus_req) return;
+  s_bus_hold = true;
+  while (s_bus_req) taskYIELD();
+  s_bus_hold = false;
+}
 
 static void tone(int hz, int ms) {
   if (hz <= 0) {
@@ -86,6 +97,7 @@ static void buzzer_task(void *) {
       if (hz > 0) {
         s_abort = false;
         tone(hz, ms);
+        bus_gap();
         continue;
       }
 
@@ -100,7 +112,10 @@ static void buzzer_task(void *) {
       if (id < 0) break;
       s_abort = false;
       const Sfx *s = &SFX[id];
-      for (int i = 0; i < s->cnt; i += 2) tone(s->n[i], s->n[i + 1]);
+      for (int i = 0; i < s->cnt; i += 2) {
+        tone(s->n[i], s->n[i + 1]);
+        bus_gap();
+      }
     }
     s_busy = false;
   }
@@ -123,6 +138,10 @@ void buzzer_set_mute(bool m) { s_mute = m; }
 bool buzzer_muted() { return s_mute; }
 
 bool buzzer_busy() { return s_busy; }
+
+void buzzer_bus_request() { s_bus_req = true; }
+bool buzzer_bus_hold() { return s_bus_hold; }
+void buzzer_bus_release() { s_bus_req = false; }
 
 void buzzer_note(int hz, int ms) {
   if (hz <= 0 || !s_task || s_mute) return;

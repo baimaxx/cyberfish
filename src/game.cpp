@@ -415,9 +415,13 @@ static uint32_t s_sv_seq = 0;
 static void sv_wait_window() {
   // 写 flash 会把非 IRAM 的中断屏蔽，屏幕中断一被推迟，DMA 拿不到数据就是横线。
   // 等到帧末再写：之后还有 2 块扫描加垂直消隐，约 2.7ms 空档。
+  // 一块写完后，下一块必须等下一帧的帧末：先等 ISR 离开帧末窗口（新的一帧开始），
+  // 再等它走到最后两块。用 yield() 而不是 delay(1)——delay(1) 实际会睡十几到几十毫秒，
+  // 一觉睡过整个空档，几块就挤进同一个窗口，窗口一超就是横线。
   const int32_t safe_px = (int32_t)(SCR_W * SCR_H) - 2 * BB_LINES * SCR_W;
   const uint32_t t0 = millis();
-  while (g_lcd_px < safe_px && millis() - t0 < 40) delay(1);
+  while (g_lcd_px >= safe_px && millis() - t0 < 40) yield();
+  while (g_lcd_px < safe_px && millis() - t0 < 40) yield();
 }
 
 static void save_game() {
@@ -641,6 +645,7 @@ static int alive_count() {
 // ---------------- 初始化 ----------------
 void game_wipe_save() {
   s_prefs.clear();
+  esp_flash_erase_region(esp_flash_default_chip, SV_ADDR, SV_REGION);  // 裸存档也得擦，不然重启又读回来
   esp_restart();
 }
 
@@ -821,6 +826,11 @@ static void do_button(int id) {
 }
 
 void game_touch_down(int x, int y) {
+  // 外部输入（触摸芯片 / 串口调试）在这里统一夹到屏幕内，后面按坐标分区的下标才安全
+  if (x < 0) x = 0;
+  if (x >= SCR_W) x = SCR_W - 1;
+  if (y < 0) y = 0;
+  if (y >= SCR_H) y = SCR_H - 1;
   if (y >= BOT_HUD_Y) {
     do_button(x / 120);
     return;
@@ -893,6 +903,10 @@ void game_touch_down(int x, int y) {
 }
 
 void game_touch_move(int x, int y) {
+  if (x < 0) x = 0;
+  if (x >= SCR_W) x = SCR_W - 1;
+  if (y < 0) y = 0;
+  if (y >= SCR_H) y = SCR_H - 1;
   if (s_drag) {
     bright_from_x(x);
     return;
@@ -1491,8 +1505,9 @@ void game_build(Snapshot *s) {
   // 表算一次存静态数组，每帧整块拷进当前快照——只在签名变化时写 s->rowcol 的话，
   // 另一块快照会永远停在旧颜色上，两块缓冲一帧新一帧旧地交替，就是闪屏。
   static uint16_t s_rowcol_tab[SCR_H];
-  const uint32_t rsig = (uint32_t)p.hud | ((uint32_t)p.wtop << 16) ^ ((uint32_t)p.wbot << 16) ^
-                        ((uint32_t)(s_murk * 200.0f) * 2654435761u);
+  const uint32_t rsig = (uint32_t)p.hud |
+                        (((uint32_t)p.wtop << 16) ^ ((uint32_t)p.wbot << 16) ^
+                         ((uint32_t)(s_murk * 200.0f) * 2654435761u));
   if (rsig != s_rowcol_sig) {
     s_rowcol_sig = rsig;
     for (int y = 0; y < SCR_H; y++) {

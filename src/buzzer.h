@@ -13,8 +13,14 @@ void buzzer_note(int hz, int ms);
 void buzzer_set_mute(bool m);
 bool buzzer_muted();
 
-// 正在出声：主循环此时别去抢 I2C，否则每次翻转的耗时会忽长忽短
+// 正在出声：主循环别直接抢 I2C，否则每次翻转的耗时会忽长忽短
 bool buzzer_busy();
+
+// 出声时向蜂鸣器任务借总线：请求后等 buzzer_bus_hold() 变 true 才能轮询，用完调 release。
+// 任务只会在两个音之间让出，所以不会把半个周期拉长。
+void buzzer_bus_request();
+bool buzzer_bus_hold();
+void buzzer_bus_release();
 
 enum {
   SFX_ALERT = 0,

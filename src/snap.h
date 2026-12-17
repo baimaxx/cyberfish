@@ -18,9 +18,9 @@
 // FISH_ROWS 要盖住体长上限 200px 的鱼竖着游时的包围盒（体长 + 尾鳍约 260 行）。
 #define FISH_ROWS 320
 #define FISH_SPANS_MAX 64
-// 一帧里所有鱼共用的段池。段数大致按「行数 × 每行几段」算；体长封在 150px 之后，
-// 八条鱼全顶到上限也用不到一半。池子开大了内部 RAM 就分不出 HUD 缓存。
-#define FISH_SPAN_POOL 8192
+// 一帧里所有鱼共用的段池。实测最坏情况（8 条 150px 的鱼全都近竖直）约 7750 段，
+// 9216 留约 16% 余量。池子再开大内部 RAM 就分不出 HUD 缓存。
+#define FISH_SPAN_POOL 9216
 // 调色板下标：0..SPINE_N-1 是各节颜色，后面是描边/高光/光晕/眼/鳍
 enum {
   FP_DISC = 0,
@@ -47,9 +47,10 @@ enum {
 #define NLEVEL 12
 #define BIN_CAP 60
 #define SURF_N (SCR_W / 2)
-// 水面波纹最多覆盖的行数（晃动时波幅 ±10px）和每行的色段数
-#define SURF_ROWS 32
-#define SURF_RUNS 12
+// 水面波纹最多覆盖的行数（晃动时波幅约 ±16px）和每行的色段数。
+// 按实际波形穷举相位：最多 34 行、单行最多 27 段；留点余量取 38 / 32。
+#define SURF_ROWS 38
+#define SURF_RUNS 32
 
 // 屏幕布局
 #define TOP_HUD_H 54

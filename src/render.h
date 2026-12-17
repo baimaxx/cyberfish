@@ -4,7 +4,8 @@
 
 void render_init();
 
-// 主循环：每帧（ISR 帧计数变了之后）调用一次
+// 主循环：每帧（ISR 帧计数变了之后）调用一次。
+// 返回 nullptr：上一次 commit 还没被帧首切走，现在写缓冲会踩到正在等显示的 ready 块，本次跳过。
 Snapshot *render_begin();
 void render_commit();
 

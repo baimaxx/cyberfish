@@ -61,11 +61,12 @@ static inline uint32_t ghash(const char *s, int len) {
   return h & (GHASH_N - 1);
 }
 
-// 沙底地形（静态）
+// 沙底地形（静态）。每行最多几段：两座沙丘加纹波把一行切成最多 4 段沙、7 段表面亮线
+#define SAND_RUNS 8
 static uint8_t s_sand_n[SAND_ROWS];
-static int16_t s_sand_x0[SAND_ROWS][3], s_sand_x1[SAND_ROWS][3];
+static int16_t s_sand_x0[SAND_ROWS][SAND_RUNS], s_sand_x1[SAND_ROWS][SAND_RUNS];
 static uint8_t s_sand_hi_n[SAND_ROWS];
-static int16_t s_sand_hi_x0[SAND_ROWS][3], s_sand_hi_x1[SAND_ROWS][3];
+static int16_t s_sand_hi_x0[SAND_ROWS][SAND_RUNS], s_sand_hi_x1[SAND_ROWS][SAND_RUNS];
 // 这一行往下整行都是沙：背景参考行直接铺沙色，sand_row 不再拷第二遍
 static int s_sand_full_y = SCR_H;
 
@@ -93,8 +94,9 @@ static struct {
   uint8_t sr0, sr9;
 } s_hole_log[HOLE_LOG];
 
-// 心形点阵：const 会落在 flash，写 NVS 时 flash cache 被关，ISR 读它就会卡住
-static uint8_t HEART[6] = {0x36, 0x7F, 0x7F, 0x3E, 0x1C, 0x08};
+// 心形点阵：只读的 static 会被编译器放进 flash，写 NVS 时 flash cache 被关，ISR 读它就会卡住；
+// volatile 保证它留在 DRAM（改 map 里 .rodata._ZL5HEART 消失为准）
+static volatile uint8_t HEART[6] = {0x36, 0x7F, 0x7F, 0x3E, 0x1C, 0x08};
 
 // ---------------- 基础绘制 ----------------
 static inline uint16_t IRAM_ATTR add565(uint16_t a, uint16_t b, int t) {
@@ -559,9 +561,9 @@ static void IRAM_ATTR ripple_row(uint16_t *row, int y, const RippleSnap *r) {
 static void IRAM_ATTR spark_row(uint16_t *row, int y, const SparkSnap *sp) {
   const int dy = y - sp->y;
   if (sp->kind == 1) {  // 心
-    if (dy < 0 || dy > 5) return;
-    const uint8_t bits = HEART[dy];
     const int sc = sp->sz ? sp->sz : 1;
+    if (dy < 0 || dy >= 6 * sc) return;  // 纵向同样按 sc 放大，不然大号心是扁的
+    const uint8_t bits = HEART[dy / sc];
     int b = 0;
     while (b < 7) {
       if (!(bits & (0x40 >> b))) {
@@ -686,24 +688,37 @@ static void IRAM_ATTR build_block(const Snapshot *s, int y) {
   s_nruns = n;
   s_yref = y0;
 
-  const bool sand = y0 >= s_sand_full_y;
-  const uint16_t base = sand ? s->sandcol : s->rowcol[y0];
-  const int gain = s->gain_blk[blk];
-  for (int i = 0; i < NLEVEL * 2; i++) {
-    s_tab[i] = add565(base, s->raycol, (i * gain) >> (sand ? 6 : 5));
-    s_stab[i] = add565(s->sandcol, s->raycol, (i * gain) >> 6);
-  }
-
-  // 两条参考行：偶数行一档亮度、奇数行高一档，纵向抖动掉光柱边缘的台阶
-  for (int i = 0; i < n; i++) {
-    fill_span(s_bg[0], s_run_x0[i], s_run_x1[i], s_tab[s_run_lv[i] * 2]);
-    fill_span(s_bg[1], s_run_x0[i], s_run_x1[i], s_tab[s_run_lv[i] * 2 + 1]);
-  }
-  if (!sand && y0 + BB_LINES > SAND_Y0 && y0 < SAND_Y0 + SAND_ROWS) {
+  // 沙底的光斑参考行：底色是沙、光柱指数也用 >>6。只有跨 SAND_Y0、还没到整行沙的块需要
+  if (y0 < s_sand_full_y && y0 + BB_LINES > SAND_Y0) {
+    const int gain = s->gain_blk[blk];
+    for (int i = 0; i < NLEVEL * 2; i++)
+      s_stab[i] = add565(s->sandcol, s->raycol, (i * gain) >> 6);
     for (int i = 0; i < n; i++) {
       fill_span(s_sbg[0], s_run_x0[i], s_run_x1[i], s_stab[s_run_lv[i] * 2]);
       fill_span(s_sbg[1], s_run_x0[i], s_run_x1[i], s_stab[s_run_lv[i] * 2 + 1]);
     }
+  }
+}
+
+// 背景分三类：HUD 条带（纯色，不加光柱）、水体（行渐变+光柱）、整行沙（沙色+光柱）。
+// 三处分界（TOP_HUD_H、BOT_HUD_Y、s_sand_full_y）都不在 16 行块上，同一块里会跨类别，
+// 所以按行取类别、类别变了就按该行重建参考行。
+enum { BG_HUD = 0, BG_WATER = 1, BG_SAND = 2 };
+
+static inline int IRAM_ATTR bg_mode(int y) {
+  if (y < TOP_HUD_H || y >= BOT_HUD_Y) return BG_HUD;
+  return y >= s_sand_full_y ? BG_SAND : BG_WATER;
+}
+
+// 两条参考行：偶数行一档亮度、奇数行高一档，纵向抖动掉光柱边缘的台阶
+static void IRAM_ATTR build_block_bg(const Snapshot *s, int blk, int mode, int y) {
+  const uint16_t base = mode == BG_SAND ? s->sandcol : s->rowcol[y];
+  const int gain = mode == BG_HUD ? 0 : s->gain_blk[blk];
+  const int sh = mode == BG_SAND ? 6 : 5;
+  for (int i = 0; i < NLEVEL * 2; i++) s_tab[i] = add565(base, s->raycol, (i * gain) >> sh);
+  for (int i = 0; i < s_nruns; i++) {
+    fill_span(s_bg[0], s_run_x0[i], s_run_x1[i], s_tab[s_run_lv[i] * 2]);
+    fill_span(s_bg[1], s_run_x0[i], s_run_x1[i], s_tab[s_run_lv[i] * 2 + 1]);
   }
 }
 
@@ -780,24 +795,30 @@ static inline void IRAM_ATTR copy_words(uint16_t *d, const uint16_t *s, size_t p
 void IRAM_ATTR render_rows(uint16_t *dst, int y0, int rows) {
   const Snapshot *s = s_cur;
   if (s_hud_ok) {  // HUD 条带已经在主循环画好，整段拷过去
-    if (y0 + rows <= TOP_HUD_H) {
+    if (y0 + rows <= HUD_CACHE_Y1) {
       if (s_hud_writing) s_hud_race++;
       copy_words(dst, s_hud_top + (size_t)y0 * SCR_W, (size_t)rows * SCR_W);
       return;
     }
-    if (y0 >= BOT_HUD_Y) {
+    if (y0 >= HUD_CACHE_Y2) {
       if (s_hud_writing) s_hud_race++;
-      copy_words(dst, s_hud_bot + (size_t)(y0 - BOT_HUD_Y) * SCR_W, (size_t)rows * SCR_W);
+      copy_words(dst, s_hud_bot + (size_t)(y0 - HUD_CACHE_Y2) * SCR_W, (size_t)rows * SCR_W);
       return;
     }
   }
-  int cur_blk = -1;
+  int cur_blk = -1, cur_bg = -1;
   for (int r = 0; r < rows; r++) {
     const int y = y0 + r;
     const int blk = y >> 4;
     if (blk != cur_blk) {  // 回调给的行数不一定是整块，跨块要重建游程
       build_block(s, y);
       cur_blk = blk;
+      cur_bg = -1;
+    }
+    const int m = bg_mode(y);
+    if (m != cur_bg) {  // 同一块里跨了 HUD / 水体 / 沙底的分界
+      build_block_bg(s, blk, m, y);
+      cur_bg = m;
     }
     draw_line(dst + (size_t)r * SCR_W, y, s);
   }
@@ -836,13 +857,12 @@ void render_hud_rebuild(const Snapshot *s) {
   if (g_lcd_px < lo_px || g_lcd_px >= hi_px) return;
   const uint32_t t0 = micros();
   s_hud_writing = true;
-  for (int y = 0; y < TOP_HUD_H; y++) {
-    // 只有前 3 块是 ISR 直接拷缓存的，第 4 块（y 48..63）走正常路径，那里的图元表空不空无所谓
-    if (y < 3 * BB_LINES && s->bin_n[y >> 4] == 0) s_hud_empty++;
+  for (int y = 0; y < HUD_CACHE_Y1; y++) {
+    if (s->bin_n[y >> 4] == 0) s_hud_empty++;
     hud_row(s_hud_top + (size_t)y * SCR_W, y, s);
   }
-  for (int y = BOT_HUD_Y; y < SCR_H; y++)
-    hud_row(s_hud_bot + (size_t)(y - BOT_HUD_Y) * SCR_W, y, s);
+  for (int y = HUD_CACHE_Y2; y < SCR_H; y++)
+    hud_row(s_hud_bot + (size_t)(y - HUD_CACHE_Y2) * SCR_W, y, s);
   s_hud_writing = false;
   s_hud_ok = true;
   const uint32_t dt = micros() - t0;
@@ -855,12 +875,16 @@ void IRAM_ATTR render_frame_start() {
   s_frame++;
 }
 
-Snapshot *render_begin() { return &s_snap[1 - s_active]; }
+Snapshot *render_begin() {
+  // 上一次 commit 还没被帧首（render_frame_start）切走时 active != ready，
+  // 这时 1 - active 正是 ready：写它会被 ISR 在下一帧读走。返回 nullptr 让主循环等下一次帧首
+  return s_active == s_ready ? &s_snap[1 - s_active] : nullptr;
+}
 
 void render_commit() { s_ready = 1 - s_active; }
 
 uint32_t render_frame_count() { return s_frame; }
-int render_active_snapshot() { return s_active; }
+int IRAM_ATTR render_active_snapshot() { return s_active; }
 const Snapshot *render_cur_snapshot() { return s_cur; }
 uint32_t render_bin_overflow() { return s_bin_ovf; }
 void render_bin_overflow_inc() { s_bin_ovf++; }
@@ -979,7 +1003,7 @@ void render_init() {
       }
       int x2 = x;
       while (x2 + 1 < SCR_W && top[x2 + 1] <= y) x2++;
-      if (n < 3) {
+      if (n < SAND_RUNS) {
         s_sand_x0[i][n] = (int16_t)x;
         s_sand_x1[i][n] = (int16_t)x2;
         n++;
@@ -1002,7 +1026,7 @@ void render_init() {
         if (d2 < 0 || d2 > 1) break;
         x2++;
       }
-      if (hn < 3) {
+      if (hn < SAND_RUNS) {
         s_sand_hi_x0[i][hn] = (int16_t)x;
         s_sand_hi_x1[i][hn] = (int16_t)x2;
         hn++;
@@ -1020,8 +1044,10 @@ void render_init() {
     }
   }
 
-  s_hud_top = (uint16_t *)heap_caps_malloc((size_t)TOP_HUD_H * SCR_W * 2, MALLOC_CAP_INTERNAL);
-  s_hud_bot = (uint16_t *)heap_caps_malloc((size_t)(SCR_H - BOT_HUD_Y) * SCR_W * 2,
+  // 只缓存 ISR 真正会整段拷贝的两条：顶部 3 块（0..HUD_CACHE_Y1）和底部 2 块（HUD_CACHE_Y2..639）。
+  // 其余 HUD 行（48..53、596..607）走逐行现画，背景按行取 HUD 纯色，不需要额外缓存。
+  s_hud_top = (uint16_t *)heap_caps_malloc((size_t)HUD_CACHE_Y1 * SCR_W * 2, MALLOC_CAP_INTERNAL);
+  s_hud_bot = (uint16_t *)heap_caps_malloc((size_t)(SCR_H - HUD_CACHE_Y2) * SCR_W * 2,
                                            MALLOC_CAP_INTERNAL);
   // 拿不到内部 RAM 就没有 HUD 缓存，整条 HUD 会退回逐行现画：水面一高就会漫进 HUD 条带。
   // 以前这里没检查，静默失败了一次（把渲染层的表调大之后内部 RAM 不够了）。

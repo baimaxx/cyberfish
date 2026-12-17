@@ -166,7 +166,7 @@ bool IRAM_ATTR render_bounce(void *buf, int pos_px, int len_bytes) {
     s_fsum += sum;
     s_fcnt += (uint32_t)((px_len + 7) / 8);
     const int b = (pos_px / SCR_W) / BB_LINES;
-    if (b < NBLOCKS) s_blk_sum[b] = sum;
+    if (b < NBLOCKS) s_blk_sum[b] += sum;
   }
 
   if (s_cap_armed && s_cap_buf) {  // 抓帧：抄进 PSRAM，画面照常刷新
@@ -224,9 +224,10 @@ static uint32_t s_hud_sig = 0;
 static void publish() {
   const uint32_t f = render_frame_count();
   if (f == s_pub_frame) return;
+  Snapshot *s = render_begin();
+  if (!s) return;  // 上一次提交还没被帧首切走，等下一次帧首再试
   s_pub_frame = f;
   s_pub_cnt++;
-  Snapshot *s = render_begin();
   game_build(s);
   render_commit();
   const uint32_t sig = game_hud_sig();
@@ -412,8 +413,9 @@ void setup() {
     delay(100);
     const uint32_t dc = xthal_get_ccount() - c0;
     const uint32_t du = micros() - u0;
-    Serial.printf("[sys] cpu=%dMHz  ccount=%lu over %luus => %lu cyc/us\n", getCpuFrequencyMhz(),
-                  (unsigned long)dc, (unsigned long)du, (unsigned long)(dc / du));
+    Serial.printf("[sys] cpu=%luMHz  ccount=%lu over %luus => %lu cyc/us\n",
+                  (unsigned long)getCpuFrequencyMhz(), (unsigned long)dc, (unsigned long)du,
+                  (unsigned long)(dc / du));
   }
   Serial.println("[sys] ready");
 
@@ -463,13 +465,33 @@ void loop() {
   }
 
   // ---- 触摸 / 摇一摇 ----
-  // 出声时让出 I2C：蜂鸣器每半个周期就要写一次扩展芯片，被这里抢一次锁，
-  // 那个半周期就会被拉长，听起来就是刺啦声。音效最长几百毫秒，丢几次轮询无感。
+  // 出声时蜂鸣器每半个周期（0.5~2ms）就要写一次扩展芯片，被这里抢一次锁，
+  // 那个半周期就会被拉长，听起来就是刺啦声。所以不硬抢，在音符间隙向蜂鸣器任务借总线：
+  // 任务停在两个音之间，主循环轮询完再还回去。停顿只有零点几毫秒，听不出来；
+  // 孵化曲长达 2.7s，这样出声期间触摸也不会失灵。
   static uint32_t last_touch_us = 0;
   static uint32_t last_imu_us = 0;
   static uint32_t shake_cd_ms = 0;
   static bool touching = false;
+  static uint8_t bus_state = 0;  // 0 空闲 / 1 已请求 / 2 已借到（本轮轮询完释放）
+  bool borrowed = false;
+  bool may_poll = false;
   if (!buzzer_busy()) {
+    may_poll = true;
+    bus_state = 0;
+  } else if (bus_state == 0) {
+    buzzer_bus_request();
+    bus_state = 1;
+  } else if (bus_state == 1) {
+    if (buzzer_bus_hold()) {
+      may_poll = true;
+      borrowed = true;
+      bus_state = 2;
+    }
+  } else if (!buzzer_bus_hold()) {
+    bus_state = 0;
+  }
+  if (may_poll) {
     const uint32_t p0 = xthal_get_ccount();
     if (now_us - last_touch_us >= 4000) {
       last_touch_us = now_us;
@@ -504,6 +526,7 @@ void loop() {
     s_poll_n++;
     if (pused > s_poll_max) s_poll_max = pused;
   }
+  if (borrowed) buzzer_bus_release();
 
   // ---- 串口 ----
   static bool want_stats = false;
@@ -597,7 +620,6 @@ void loop() {
     else if (ch == 'h') game_touch_down(300, 620);  // 孵化
     else if (ch == 'B') game_touch_down(420, 620);  // 设置
     else if (ch == 'V') game_touch_down(200, 560);  // 面板里的声音开关
-    else if (ch == 'S') { game_touch_down(216, 480); game_touch_up(); }  // 面板里拖亮度
     else if (ch == 'T') {  // 调试：模拟一次触摸，格式 "T320 550\n"
       char buf[32];
       const size_t n = Serial.readBytesUntil('\n', buf, sizeof(buf) - 1);
