@@ -591,8 +591,10 @@ static void IRAM_ATTR bar_row(uint16_t *row, int y, const BarSnap *b) {
 
 static void IRAM_ATTR text_row(uint16_t *row, int y, const TextSnap *t) {
   const int sc = t->scale ? t->scale : 1;
-  const int r = sc == 1 ? (y - t->y) : (y - t->y) / sc;
-  if (r < 0 || r >= GLYPH_CELL_H) return;
+  const int dy = y - t->y;
+  if (dy < 0) return;  // 不能直接除：-1/sc 在 C 里截断成 0，会跑到字格外面重画第 0 行
+  const int r = sc == 1 ? dy : dy / sc;
+  if (r >= GLYPH_CELL_H) return;
   int x = t->x;
   for (int i = 0; i < t->n; i++) {
     const Glyph *g = &s_glyphs[t->g[i]];

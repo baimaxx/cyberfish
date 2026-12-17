@@ -412,19 +412,73 @@ struct Save {
 static uint32_t s_sv_next = 0;
 static uint32_t s_sv_seq = 0;
 
+// 分块写状态：sv_begin() 先把当前状态抄进静态缓冲并挑好槽位；运行期由主循环里的 sv_step()
+// 每帧末空档写一块、不阻塞；开机阶段和调试命令走 sv_drain() 阻塞写完。
+static uint8_t s_sv_buf[SV_SLOT];
+static uint32_t s_sv_wr_addr = 0;   // 正在写的槽位地址；0 = 空闲
+static uint32_t s_sv_wr_off = 0;    // 已写到缓冲的偏移
+static bool s_sv_wr_inwin = false;  // 本帧的窗口已经写过一块
+static bool s_sv_wr_again = false;  // 写到一半又有人要存盘：写完这轮再存一份最新的
+
+// 帧末窗口的起点：最后两块的起始像素位置
+#define SV_SAFE_PX ((int32_t)(SCR_W * SCR_H) - 2 * BB_LINES * SCR_W)
+
+static void sv_begin();
+
+static void sv_after_chunk() {
+  s_sv_wr_off += SV_CHUNK;
+  if (s_sv_wr_off < SV_SLOT) return;
+  s_sv_wr_addr = 0;
+  if (s_sv_wr_again) {  // 另起一个槽位写：半写过的槽位不能重写（flash 只能把 1 写成 0）
+    s_sv_wr_again = false;
+    sv_begin();
+  }
+}
+
 static void sv_wait_window() {
   // 写 flash 会把非 IRAM 的中断屏蔽，屏幕中断一被推迟，DMA 拿不到数据就是横线。
   // 等到帧末再写：之后还有 2 块扫描加垂直消隐，约 2.7ms 空档。
   // 一块写完后，下一块必须等下一帧的帧末：先等 ISR 离开帧末窗口（新的一帧开始），
   // 再等它走到最后两块。用 yield() 而不是 delay(1)——delay(1) 实际会睡十几到几十毫秒，
   // 一觉睡过整个空档，几块就挤进同一个窗口，窗口一超就是横线。
-  const int32_t safe_px = (int32_t)(SCR_W * SCR_H) - 2 * BB_LINES * SCR_W;
+  if (!display_actual_pclk()) return;  // 屏幕还没开（开机存盘）：没东西可撕，直接写
   const uint32_t t0 = millis();
-  while (g_lcd_px >= safe_px && millis() - t0 < 40) yield();
-  while (g_lcd_px < safe_px && millis() - t0 < 40) yield();
+  while (g_lcd_px >= SV_SAFE_PX && millis() - t0 < 40) yield();
+  while (g_lcd_px < SV_SAFE_PX && millis() - t0 < 40) yield();
 }
 
-static void save_game() {
+// 非阻塞步进：主循环每圈调一次。只在帧末窗口的第一块里写——从检查到写完，
+// 离下一帧帧首至少还有「1 块扫描 + 垂直消隐」约 2.2ms，一块 64B 写完不到 1ms。
+static void sv_step() {
+  static uint32_t last_f = 0;
+  const uint32_t f = render_frame_count();
+  if (f != last_f) {
+    last_f = f;
+    s_sv_wr_inwin = false;
+  }
+  if (!s_sv_wr_addr || s_sv_wr_inwin) return;
+  if (g_lcd_px < SV_SAFE_PX || g_lcd_px >= SV_SAFE_PX + BB_LINES * SCR_W) return;
+  s_sv_wr_inwin = true;
+  esp_flash_write(esp_flash_default_chip, s_sv_buf + s_sv_wr_off, s_sv_wr_addr + s_sv_wr_off,
+                  SV_CHUNK);
+  sv_after_chunk();
+}
+
+// 阻塞写完当前排队的存档（开机阶段 / 调试命令用）
+static void sv_drain() {
+  while (s_sv_wr_addr) {
+    sv_wait_window();
+    esp_flash_write(esp_flash_default_chip, s_sv_buf + s_sv_wr_off, s_sv_wr_addr + s_sv_wr_off,
+                    SV_CHUNK);
+    sv_after_chunk();
+  }
+}
+
+static void sv_begin() {
+  if (s_sv_wr_addr) {  // 上一份还没写完：等它写完再抄一份最新的（见 sv_after_chunk）
+    s_sv_wr_again = true;
+    return;
+  }
   Save sv;
   memset(&sv, 0, sizeof(sv));
   sv.magic = SAVE_MAGIC;
@@ -448,27 +502,25 @@ static void save_game() {
     esp_flash_erase_region(esp_flash_default_chip, SV_ADDR, SV_REGION);
     s_sv_next = 0;
   }
-  static uint8_t buf[SV_SLOT];
-  memset(buf, 0, sizeof(buf));
-  memcpy(buf, &sv, sizeof(sv));
-  const uint32_t addr = SV_ADDR + s_sv_next * SV_SLOT;
-  for (uint32_t off = 0; off < SV_SLOT; off += SV_CHUNK) {
-    sv_wait_window();
-    esp_flash_write(esp_flash_default_chip, buf + off, addr + off, SV_CHUNK);
-  }
-  s_sv_next++;
+  memset(s_sv_buf, 0, sizeof(s_sv_buf));
+  memcpy(s_sv_buf, &sv, sizeof(sv));
+  s_sv_wr_addr = SV_ADDR + (s_sv_next++) * SV_SLOT;
+  s_sv_wr_off = 0;
 }
 
 // 调试用：立刻存一次，并打出一共花了多久（分块写，每块等一个帧末空档）
 void game_save_now() {
   const uint32_t t0 = millis();
-  save_game();
+  sv_begin();
+  sv_drain();
   Serial.printf("[save] slot=%lu seq=%lu cost=%lums\n", (unsigned long)(s_sv_next - 1),
                 (unsigned long)s_sv_seq, (unsigned long)(millis() - t0));
 }
 
 // 调试用：擦掉裸存档区，让下次开机回到 NVS 老存档重新迁移
 void game_save_erase() {
+  s_sv_wr_addr = 0;  // 排队没写完的也一并作废
+  s_sv_wr_again = false;
   esp_flash_erase_region(esp_flash_default_chip, SV_ADDR, SV_REGION);
   s_sv_next = 0;
   s_sv_seq = 0;
@@ -673,7 +725,8 @@ void game_init() {
 
   if (!has) {
     for (int i = 0; i < 5; i++) spawn_fish(i, true);
-    save_game();
+    sv_begin();    // 屏幕还没启动，直接写完
+    sv_drain();
   } else {
     for (int i = 0; i < MAX_FISH; i++) {
       if (!s_fish[i].alive) continue;
@@ -1155,7 +1208,7 @@ static void update_stats(float dt) {
   // 彻底解决要换掉 NVS（开机擦好专用 flash 区，运行期只做短写入）。
   if (s_save_t > 600.0f) {
     s_save_t = 0;
-    save_game();
+    sv_begin();  // 非阻塞：后面的 sv_step 每帧末写一块
   }
 }
 
@@ -1222,8 +1275,9 @@ void game_update(float dt) {
   // 亮度/静音改过就立刻存一次：裸存档分块写，每块等帧末空档，不会把屏幕中断推迟
   if (s_ui_dirty) {
     s_ui_dirty = false;
-    save_game();
+    sv_begin();
   }
+  sv_step();
 }
 
 // ---------------- 压快照 ----------------
@@ -1766,12 +1820,14 @@ void game_build(Snapshot *s) {
   for (int i = 0; i < 2; i++) text_put(s, 0, 0, 0, 1, "", false);
 }
 
-// HUD 条带的重建签名：按钮高亮要立刻生效，其余内容按 1/8 秒节流就够
+// HUD 条带的重建签名：按钮高亮要立刻生效，其余内容按 1/8 秒节流就够。
+// 位段互不重叠：低 4 位是 1/8 秒刻度（每刻度 +1，相邻刻度必不同）、bit4..7 按键闪烁、
+// bit8 设置面板、bit16..23 亮度、bit24 静音。标志位从 0 变 1 时签名一定会变，缓存立刻重建。
 uint32_t game_hud_sig() {
-  uint32_t sig = (uint32_t)(s_time * 8.0f);
+  uint32_t sig = (uint32_t)(s_time * 8.0f) & 0xFu;
   for (int i = 0; i < 4; i++)
-    if (s_btn_flash[i] > 0) sig |= 1u << (i + 4);
-  if (s_settings) sig |= 1u << 9;
+    if (s_btn_flash[i] > 0) sig |= 1u << (4 + i);
+  if (s_settings) sig |= 1u << 8;
   sig |= (uint32_t)s_bright << 16 | (uint32_t)s_mute << 24;
   return sig;
 }

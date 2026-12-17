@@ -85,7 +85,7 @@ static inline void IRAM_ATTR copy_px(uint16_t *d, const uint16_t *s, size_t px) 
 static volatile uint32_t s_fsum = 0, s_fcnt = 0;
 static volatile uint32_t s_blk_sum[NBLOCKS];
 static uint16_t s_boot_mean[BOOT_FR];
-static uint16_t s_boot_blk[BOOT_FR][NBLOCKS];  // 每帧每块的采样和：整帧均值会漏掉局部带状闪
+static uint16_t s_boot_blk[BOOT_FR][NBLOCKS];  // 每帧每块的采样和/2（整块最大 120000）：整帧均值会漏掉局部带状闪
 static uint8_t s_boot_act[BOOT_FR];             // 这一帧显示的是哪块快照
 static uint16_t s_boot_pub[BOOT_FR];            // 到这一帧为止主循环发布了几次
 static volatile uint32_t s_boot_n = 0;
@@ -121,7 +121,8 @@ bool IRAM_ATTR render_bounce(void *buf, int pos_px, int len_bytes) {
       s_boot_act[s_boot_n] = (uint8_t)(render_active_snapshot() ? 1 : 0);
       s_boot_pub[s_boot_n] = (uint16_t)s_pub_cnt;
       for (int b = 0; b < NBLOCKS; b++) {
-        s_boot_blk[s_boot_n][b] = (uint16_t)(s_blk_sum[b] > 65535 ? 65535 : s_blk_sum[b]);
+        // 整块 960 个采样点的和最大 120000，右移一位存才不饱和
+        s_boot_blk[s_boot_n][b] = (uint16_t)(s_blk_sum[b] >> 1);
         s_blk_sum[b] = 0;
       }
       s_boot_n++;
@@ -541,15 +542,15 @@ void loop() {
     else if (ch == 'Q') game_fish_states();  // 调试：打印每条鱼的状态
     else if (ch == 'W') game_save_now();  // 调试：立刻存一次
     else if (ch == 'E') game_save_erase();  // 调试：擦掉裸存档区
-    else if (ch == 'X') {  // 调试：测裸 flash 擦/写各要多久（spiffs 分区没用，拿来当靶子）
+    else if (ch == 'X') {  // 调试：测裸 flash 擦/写各要多久（spiffs 分区没用，拿来当靶子；避开开头 64KB 存档区）
       static uint8_t tb[512];
       memset(tb, 0xA5, sizeof(tb));
       const uint32_t t0 = millis();
-      esp_flash_erase_region(esp_flash_default_chip, 0x610000, 4096);
+      esp_flash_erase_region(esp_flash_default_chip, 0x700000, 4096);
       const uint32_t t1 = millis();
-      esp_flash_write(esp_flash_default_chip, tb, 0x610000, 356);
+      esp_flash_write(esp_flash_default_chip, tb, 0x700000, 356);
       const uint32_t t2 = millis();
-      esp_flash_write(esp_flash_default_chip, tb, 0x610000 + 512, 64);
+      esp_flash_write(esp_flash_default_chip, tb, 0x700000 + 512, 64);
       const uint32_t t3 = millis();
       Serial.printf("[flash] 擦4K=%lums 写356B=%lums 写64B=%lums\n", (unsigned long)(t1 - t0),
                     (unsigned long)(t2 - t1), (unsigned long)(t3 - t2));

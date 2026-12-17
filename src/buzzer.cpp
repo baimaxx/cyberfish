@@ -102,14 +102,22 @@ static void buzzer_task(void *) {
       }
 
       int id = -1;
+      bool idle = false;
       portENTER_CRITICAL(&s_spin);
       if (s_qn) {
         id = s_queue[0];
         for (int i = 1; i < s_qn; i++) s_queue[i - 1] = s_queue[i];
         s_qn--;
+      } else if (!s_note_pend) {
+        // 清 busy 和「队列空」判定放在同一个临界区：主循环刚好入队的音效不会被这里写丢 busy
+        s_busy = false;
+        idle = true;
       }
       portEXIT_CRITICAL(&s_spin);
-      if (id < 0) break;
+      if (id < 0) {
+        if (idle) break;
+        continue;  // 刚入队了单音，回到循环顶先取它
+      }
       s_abort = false;
       const Sfx *s = &SFX[id];
       for (int i = 0; i < s->cnt; i += 2) {
@@ -117,7 +125,6 @@ static void buzzer_task(void *) {
         bus_gap();
       }
     }
-    s_busy = false;
   }
 }
 
@@ -129,8 +136,8 @@ void buzzer_sfx(int id) {
   if (id < 0 || id >= SFX_COUNT || !s_task || s_mute) return;
   portENTER_CRITICAL(&s_spin);
   if (s_qn < 4) s_queue[s_qn++] = (int8_t)id;
+  s_busy = true;  // 和入队同在一个临界区，避免被任务收尾时的清 busy 写丢
   portEXIT_CRITICAL(&s_spin);
-  s_busy = true;
   xTaskNotifyGive(s_task);
 }
 
@@ -149,8 +156,8 @@ void buzzer_note(int hz, int ms) {
   s_note_hz = hz;
   s_note_ms = ms;
   s_note_pend = true;  // 只留最新一个：连点时前面的音直接被顶掉
+  s_busy = true;
   portEXIT_CRITICAL(&s_spin);
   s_abort = true;  // 正在响的音效提前收尾
-  s_busy = true;
   xTaskNotifyGive(s_task);
 }
