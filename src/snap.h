@@ -107,15 +107,20 @@ static inline FishSpan span_make(int x0, int w, int c) {
 // 最高的水草 118px，加上两端圆盘和光晕不到 160 行。
 #define PLANT_ROWS 160
 
+// 一行水草的上下界打包成一个 32 位字，ISR 一次读出来再拆，省得四个数组各算一遍地址
+struct PlantRow {
+  uint8_t bx0, bx1;  // 轮廓并集；bx0 > bx1 = 这行没有
+  uint8_t hx0, hx1;  // 高光并集；hx0 > hx1 = 这行没有
+};
+
 struct PlantSnap {
   int16_t sx[PLANT_SEG], sy[PLANT_SEG];
   uint8_t sr[PLANT_SEG];
+  PlantRow row[PLANT_ROWS];
   uint16_t crim, cbody, chi, cglow;
   int16_t y0, y1;
-  int16_t xbase;                          // 下面四个数组都是相对它的偏移
+  int16_t xbase;                          // row[] 里的偏移都相对它
   uint8_t glow, rows;
-  uint8_t bx0[PLANT_ROWS], bx1[PLANT_ROWS];  // 轮廓并集；bx0 > bx1 = 这行没有
-  uint8_t hx0[PLANT_ROWS], hx1[PLANT_ROWS];  // 高光并集；hx0 > hx1 = 这行没有
 };
 
 struct BubbleSnap {

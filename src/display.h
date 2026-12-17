@@ -11,6 +11,7 @@ void display_set_backlight(uint8_t percent);
 void display_backlight_fade_in(uint8_t percent, int steps, int step_ms);
 uint32_t display_actual_pclk();
 uint32_t display_refresh_hz();
+uint32_t display_block_us();
 uint32_t display_vsync_count();
 
 // 由 main.cpp 实现：往 DMA 的 bounce buffer 里填像素。

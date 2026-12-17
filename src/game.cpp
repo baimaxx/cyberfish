@@ -12,6 +12,25 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <xtensa/core-macros.h>
+
+// 临时性能埋点：0=update_fish 1=update_world 2=update_stats 3=sv_step 4=game_update 总计
+// 5=game_build 里的 build_fish 6=build_plant 7=bake 调用本身 8=鱼几何 9=鱼配色
+static uint32_t s_gprof[10];
+void game_prof(uint32_t *out, bool reset) {
+  for (int i = 0; i < 10; i++) {
+    out[i] = s_gprof[i];
+    if (reset) s_gprof[i] = 0;
+  }
+}
+// 诊断：每帧实际烘焙量 0=鱼总行数 1=幽灵鱼数 2=带光晕鱼数 3=总段数
+static uint32_t s_bk_stat[4];
+void game_bake_stat(uint32_t *out, bool reset) {
+  for (int i = 0; i < 4; i++) {
+    out[i] = s_bk_stat[i];
+    if (reset) s_bk_stat[i] = 0;
+  }
+}
 
 // ---------------- 调色 ----------------
 static inline constexpr uint16_t rgb565(int r, int g, int b) {
@@ -252,6 +271,9 @@ static Ripple s_rip[MAX_RIPPLE];
 static Spark s_spk[MAX_SPARK];
 
 static float s_time = 0, s_boot = 0;
+// 三角函数用的时间角，每圈折回 2π：s_time 无限增长时 sinf 会走慢速大参数规约路径，
+// 跑上几分钟后每帧几十次 sinf 越来越慢；折回后角度和原来只差 2π 的整数倍。
+static float s_ang = 0;
 static float s_water_y = WATER_EMPTY;
 static float s_wave = 1.0f;
 static float s_ray_gain = 0;
@@ -1093,6 +1115,7 @@ static void update_fish(float dt, float night) {
       f->heading += dh * (1.0f - expf(-dt * 7.0f));
     }
     f->phase += dt * (3.2f + v * 0.055f);
+    if (f->phase >= 6.2831853f) f->phase -= 6.2831853f;
 
     if (f->food >= 0 && s_food[f->food].alive) {
       const float hx = f->x + cosf(f->heading) * f->len * 0.42f;
@@ -1213,8 +1236,11 @@ static void update_stats(float dt) {
 }
 
 void game_update(float dt) {
+  const uint32_t pt0 = xthal_get_ccount();
   s_time += dt;
   s_boot += dt;
+  s_ang += dt;
+  if (s_ang >= 6.2831853f) s_ang -= 6.2831853f;
 
   // ---- 开机：黑屏 → 标题 → 注水 → 鱼游进来 ----
   if (s_stage == 0 && s_boot > 0.5f) {
@@ -1268,23 +1294,33 @@ void game_update(float dt) {
     if (s_btn_flash[i] > 0) s_btn_flash[i] -= dt;
 
   if (s_live) {
+    const uint32_t a = xthal_get_ccount();
     update_fish(dt, night);
+    const uint32_t b = xthal_get_ccount();
     update_world(dt);
+    const uint32_t c = xthal_get_ccount();
     update_stats(dt);
+    const uint32_t d = xthal_get_ccount();
+    s_gprof[0] += b - a;
+    s_gprof[1] += c - b;
+    s_gprof[2] += d - c;
   }
   // 亮度/静音改过就立刻存一次：裸存档分块写，每块等帧末空档，不会把屏幕中断推迟
   if (s_ui_dirty) {
     s_ui_dirty = false;
     sv_begin();
   }
+  const uint32_t e = xthal_get_ccount();
   sv_step();
+  s_gprof[3] += xthal_get_ccount() - e;
+  s_gprof[4] += xthal_get_ccount() - pt0;
 }
 
 // ---------------- 压快照 ----------------
 static void bin_add(Snapshot *s, int y0, int y1, int type, int idx) {
   if (y1 < y0) return;
   // ISR 直接拷 HUD 缓存的是 y 0..47 和 y 608..639，其余走实时路径。跨在这两条线上的图元
-  // 会被劈成两半：缓存那半 8Hz、实时那半 43Hz，点一下内容一变就闪。
+  // 会被劈成两半：缓存那半 8Hz、实时那半跟屏幕同步，点一下内容一变就闪。
   if ((y0 < HUD_CACHE_Y1 && y1 >= HUD_CACHE_Y1) || (y0 < HUD_CACHE_Y2 && y1 >= HUD_CACHE_Y2))
     s_hud_straddle++;
   int b0 = y0 / BB_LINES, b1 = y1 / BB_LINES;
@@ -1349,14 +1385,14 @@ static void build_plant(Snapshot *s, int i, float wave) {
   const float base = render_sand_top((int)clampf(p->x, 0, SCR_W - 1));
   int y0 = 32767, y1 = -32768;
   for (int k = 0; k < PLANT_SEG; k++) {
-    const float u = (float)k / (float)(PLANT_SEG - 1);
+    const float u = (float)k * (1.0f / (float)(PLANT_SEG - 1));
     float x, y, r;
     if (p->kind == 1) {  // 石头：横向一串圆盘
       x = p->x - 24.0f + 48.0f * u;
       y = base + 6.0f - 10.0f * sinf(u * 3.14159f);
       r = 5.0f + 9.0f * sinf(u * 3.14159f);
     } else {
-      const float sway = sinf(s_time * 0.9f + p->ph + u * 1.8f) * p->h * 0.11f * u * u * wave;
+      const float sway = sinf(s_ang * 0.9f + p->ph + u * 1.8f) * p->h * 0.11f * u * u * wave;
       x = p->x + sway;
       y = base + 4.0f - u * p->h;
       // 半径按节距取，保证相邻圆盘始终重叠——不重叠就会画成一串散点
@@ -1393,6 +1429,7 @@ static void build_plant(Snapshot *s, int i, float wave) {
 
 static void build_fish(Snapshot *s, Fish *f) {
   FishSnap *o = &s->fish[s->nfish];
+  const uint32_t g0 = xthal_get_ccount();
   const float L = f->len;
   const float dirx = cosf(f->heading), diry = sinf(f->heading);
   float nx = -diry, ny = dirx;
@@ -1411,7 +1448,7 @@ static void build_fish(Snapshot *s, Fish *f) {
   int y0 = 32767, y1 = -32768;
 
   for (int k = 0; k < SPINE_N; k++) {
-    const float u = (float)k / (float)(SPINE_N - 1);
+    const float u = (float)k * (1.0f / (float)(SPINE_N - 1));
     const float amp = L * (0.018f + 0.15f * u * u) * swing;
     const float off = amp * sinf(f->phase - u * 2.6f);
     const float along = L * (0.42f - 0.84f * u);
@@ -1490,6 +1527,8 @@ static void build_fish(Snapshot *s, Fish *f) {
   o->ghost = f->ghost;
 
   // ---- 颜色 ----
+  const uint32_t g1 = xthal_get_ccount();
+  s_gprof[8] += g1 - g0;
   const FishKind &kd = FISH_KINDS[f->kind];
   const uint16_t band_mask = FISH_BAND_MASK[f->kind];
   for (int k = 0; k < SPINE_N; k++) {
@@ -1537,7 +1576,16 @@ static void build_fish(Snapshot *s, Fish *f) {
   if (y1 >= HUD_CACHE_Y2) s_fish_in_hud++;
   o->y0 = (int16_t)y0;
   o->y1 = (int16_t)y1;
-  if (!render_bake_fish(s, o)) return;  // 段池放不下：这条鱼这一帧不画
+  const uint32_t g2 = xthal_get_ccount();
+  s_gprof[9] += g2 - g1;
+  const uint16_t span_before = s->fspan_n;
+  const int baked = render_bake_fish(s, o);
+  s_gprof[7] += xthal_get_ccount() - g2;
+  if (!baked) return;  // 段池放不下：这条鱼这一帧不画
+  s_bk_stat[0] += o->rows;
+  s_bk_stat[1] += o->ghost;
+  s_bk_stat[2] += o->glow ? 1 : 0;
+  s_bk_stat[3] += (uint32_t)(s->fspan_n - span_before);
   bin_add(s, y0, y1, P_FISH, s->nfish);
   // 诊断：分桶满了会把这格丢掉，鱼身上就缺一条横带。查一遍有没有漏掉的块。
   const uint16_t tag = (uint16_t)((P_FISH << 8) | s->nfish);
@@ -1550,7 +1598,7 @@ static void build_fish(Snapshot *s, Fish *f) {
   s->nfish++;
 }
 
-void game_build(Snapshot *s) {
+void game_build(Snapshot *s, bool skip_hud) {
   const Pal &p = s_pal;
 
   // ---- 水色 ----
@@ -1631,8 +1679,8 @@ void game_build(Snapshot *s) {
 
   // ---- 光柱 ----
   for (int i = 0; i < MAX_RAYS; i++) {
-    s->ray_cx[i] = (int16_t)(RAY_X[i] + 24.0f * sinf(s_time * 0.21f + i * 1.9f));
-    s->ray_hw[i] = (int16_t)(RAY_W[i] * (0.85f + 0.15f * sinf(s_time * 0.47f + i * 2.3f)));
+    s->ray_cx[i] = (int16_t)(RAY_X[i] + 24.0f * sinf(s_ang * 0.21f + i * 1.9f));
+    s->ray_hw[i] = (int16_t)(RAY_W[i] * (0.85f + 0.15f * sinf(s_ang * 0.47f + i * 2.3f)));
     s->ray_lv[i] = (uint8_t)(RAY_LV[i] * s_ray_gain);
   }
   s->ray_slant = (int16_t)(RAY_SLANT * 256.0f);
@@ -1681,7 +1729,11 @@ void game_build(Snapshot *s) {
   bin_add(s, sand_y0, BOT_HUD_Y - 1, P_SAND, 0);
 
   // ---- 水草 / 石头 ----
-  for (int i = 0; i < MAX_PLANT; i++) build_plant(s, i, s_wave);
+  {
+    const uint32_t p0 = xthal_get_ccount();
+    for (int i = 0; i < MAX_PLANT; i++) build_plant(s, i, s_wave);
+    s_gprof[6] += xthal_get_ccount() - p0;
+  }
 
   if (s_live) {
     // ---- 浮游粒子 ----
@@ -1693,7 +1745,7 @@ void game_build(Snapshot *s) {
       o->x = (int16_t)pt->x;
       o->y = (int16_t)pt->y;
       o->sz = 1;
-      o->c = dim565(p.ray, (int)(70.0f + 50.0f * sinf(s_time * 1.3f + pt->ph)));
+      o->c = dim565(p.ray, (int)(70.0f + 50.0f * sinf(s_ang * 1.3f + pt->ph)));
       bin_add(s, o->y, o->y + 1, P_PART, s->npart);
       s->npart++;
     }
@@ -1725,7 +1777,11 @@ void game_build(Snapshot *s) {
       }
       order[b + 1] = key;
     }
-    for (int a = 0; a < n; a++) build_fish(s, &s_fish[order[a]]);
+    {
+      const uint32_t f0 = xthal_get_ccount();
+      for (int a = 0; a < n; a++) build_fish(s, &s_fish[order[a]]);
+      s_gprof[5] += xthal_get_ccount() - f0;
+    }
 
     // ---- 饲料 ----
     for (int i = 0; i < MAX_FOOD; i++) {
@@ -1767,6 +1823,9 @@ void game_build(Snapshot *s) {
   }
 
   // ---- HUD ----
+  // HUD 全部落在 ISR 直接拷缓存的条带里（0..47 / 608..639）：签名没变时 ISR 照旧拷缓存，
+  // 不用在快照里生成 HUD 图元；只有要重画缓存的那一帧才需要。
+  if (skip_hud) return;
   if (!s_hud) {
     text_put(s, 240, 26, COL_GOLD, 1, s_msg_t > 0 ? s_msg : "", true);
     for (int i = 0; i < 13; i++) text_put(s, 0, 0, 0, 1, "", false);
@@ -1811,7 +1870,7 @@ void game_build(Snapshot *s) {
   }
   // 顶部 HUD 只有前三块（y 0..47）是 ISR 直接拷缓存的，第 4 块走实时路径。
   // 字格高 26，第二行原来放在 y=26，跨到 52——正好骑在 48 这条线上，
-  // 上面那截 8Hz、下面那截 43Hz，字被劈成两半，点一下出条消息就闪。
+  // 上面那截 8Hz、下面那截实时，字被劈成两半，点一下出条消息就闪。
   // 所以第二行压到 y=21，整个字格落在 21..47，全在缓存里。
   text_put(s, 240, 21, COL_MSG, 1, s_msg_t > 0 ? s_msg : "", true);
   snprintf(buf, sizeof(buf), "养鱼 %d 条", cnt);

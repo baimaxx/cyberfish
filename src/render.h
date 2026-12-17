@@ -3,6 +3,7 @@
 #include "snap.h"
 
 void render_init();
+void render_alloc_bake();
 
 // 主循环：每帧（ISR 帧计数变了之后）调用一次。
 // 返回 nullptr：上一次 commit 还没被帧首切走，现在写缓冲会踩到正在等显示的 ready 块，本次跳过。
@@ -37,8 +38,10 @@ void render_hole_print();         // 打印头几条空行的现场
 void render_span_print(const Snapshot *s);  // 打印第一条鱼的半径/调色板/中间那行的段表
 const Snapshot *render_cur_snapshot();   // 调试用：ISR 当前正在显示的那块快照
 
-uint32_t render_dbg_mask();        // 调试：按图元类型开关某一层
-void render_set_dbg_mask(uint32_t m);
+// 临时性能埋点：out[20] 各项耗时（周期数），reset=true 读完清零
+void render_prof(uint32_t *out, bool reset);
+// 调试：自检向量拷贝/填充工具
+void render_selftest();
 
 // 主循环：把一条鱼的几何和颜色烘成逐行的段表，写进快照的段池。放不下返回 0。
 int render_bake_fish(Snapshot *s, FishSnap *o);

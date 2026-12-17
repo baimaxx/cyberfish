@@ -38,7 +38,7 @@ static volatile bool s_trace_arm = false;
 static volatile bool s_hold = false;  // dump 整帧时让 ISR 别碰渲染状态，否则两边互相踩
 static volatile uint32_t s_budget_cc = 0;  // DMA 读完一块 bounce buffer 的周期数
 
-// 中断入口延迟：DMA 每 537us 要一次数据，理想情况下两次回调入口正好相隔一个周期。
+// 中断入口延迟：DMA 每隔一个块周期（约 330us）要一次数据，理想情况下两次回调入口正好相隔一个周期。
 // 被别的高优先级中断（I2C、蜂鸣器任务）抢先时，入口会晚，晚太多 + 自身执行时间 > 周期就撕裂，
 // 而 s_over 只看执行时间，看不到这一段。
 static volatile uint32_t s_prev_t0 = 0;
@@ -58,6 +58,8 @@ static volatile int s_cap_n = 1;        // 这次要抓几帧
 static volatile int s_cap_idx = 0;      // 正在抄第几帧
 static uint32_t s_cap_f0 = 0;            // 挂钩子时的帧号
 static uint64_t s_loop_cc = 0;
+static uint64_t s_loop_upd_cc = 0, s_loop_pub_cc = 0;  // 临时埋点：game_update / publish 分别用了多少
+static uint32_t s_prof_build = 0, s_prof_hudrb = 0;    // 临时埋点：publish 内部 game_build / HUD 重画
 static uint32_t s_loop_max = 0, s_loop_n = 0;  // 主循环一次 update+publish 的耗时
 static uint64_t s_poll_cc = 0;
 static uint32_t s_poll_max = 0, s_poll_n = 0;  // 触摸+陀螺仪轮询的耗时
@@ -214,7 +216,7 @@ bool IRAM_ATTR render_bounce(void *buf, int pos_px, int len_bytes) {
 }
 
 // DMA 读完一块 bounce buffer 要多久：这段时间内必须把下一块填好，否则会撕
-static float dma_budget_us() { return 16.0f * 620.0f * 1.0e6f / (float)display_actual_pclk(); }
+static float dma_budget_us() { return (float)display_block_us(); }
 
 // ---------------- 主循环 → ISR ----------------
 // 每个 ISR 帧只发布一次：发布后 ISR 下一帧切到这份，主循环再等一帧才写另一份，
@@ -229,13 +231,18 @@ static void publish() {
   if (!s) return;  // 上一次提交还没被帧首切走，等下一次帧首再试
   s_pub_frame = f;
   s_pub_cnt++;
-  game_build(s);
-  render_commit();
   const uint32_t sig = game_hud_sig();
-  if (sig != s_hud_sig) {
+  const bool hud_same = (sig == s_hud_sig);
+  const uint32_t a = xthal_get_ccount();
+  game_build(s, hud_same);
+  const uint32_t b = xthal_get_ccount();
+  render_commit();
+  if (!hud_same) {
     s_hud_sig = sig;
     render_hud_rebuild(s);
   }
+  s_prof_build += b - a;
+  s_prof_hudrb += xthal_get_ccount() - b;
 }
 
 // 把 DMA 实际收到的那几帧回传电脑（no_fb 模式下没有 framebuffer 可看）。
@@ -379,13 +386,13 @@ void setup() {
   render_init();
   game_init();
 
-  // LCD_CAM 只能把 240MHz 整数分频。13 分频 → 18.46MHz、43Hz，每个 16 行块的 DMA 窗口是
-  // 16*620/18.46MHz = 537us；实测最慢的块（几条鱼 + 水草 + 涟漪挤在一起）约 330us，
-  // 每秒 8 次连点时峰值 512us。12 分频只有 496us，偶发尖峰会超窗，超窗就是一道横条撕裂。
-  if (!display_init(240000000 / 13)) {
+  // LCD_CAM 只能把 240MHz 整数分频。面板官方时序行 548 / 场 668，9 分频 → 26.7MHz、
+  // 72.8Hz，每个 16 行块的 DMA 窗口 328us；实测最慢的块 242us，有余量不超窗。
+  if (!display_init(240000000 / 9)) {
     Serial.println("[lcd] init failed");
     return;
   }
+  render_alloc_bake();
   if (!touch_init()) Serial.println("[touch] init failed");
   if (!imu_init()) Serial.println("[imu] QMI8658 init failed");
 
@@ -450,18 +457,22 @@ void loop() {
 
   static uint32_t s_us = 0;
   const uint32_t now_us = micros();
-  float dt = (now_us - s_us) * 1e-6f;
-  if (dt > 0.05f) dt = 0.05f;
-  s_us = now_us;
 
-  // 先更新再轮询：轮询走 I2C，一次可能好几毫秒甚至更长，放在前面会把鱼的更新拖到
-  // 屏幕刷新率以下，鱼的位置一帧一个样（屏幕上 43fps，游戏只有 30fps），看着就是闪。
-  {
+  // 只在有新画面要发布时才推进游戏：一帧里多跑的那些次 update 画面上根本看不到，
+  // 43fps 下每帧曾空转 50 次、烧掉近一半 CPU。
+  if (render_frame_count() != s_pub_frame) {
+    float dt = (now_us - s_us) * 1e-6f;
+    if (dt > 0.05f) dt = 0.05f;
+    s_us = now_us;
     const uint32_t t0 = xthal_get_ccount();
     game_update(dt);
+    const uint32_t t1 = xthal_get_ccount();
     publish();
-    const uint32_t used = xthal_get_ccount() - t0;
+    const uint32_t t2 = xthal_get_ccount();
+    const uint32_t used = t2 - t0;
     s_loop_cc += used;
+    s_loop_upd_cc += t1 - t0;
+    s_loop_pub_cc += t2 - t1;
     s_loop_n++;
     if (used > s_loop_max) s_loop_max = used;
   }
@@ -599,22 +610,8 @@ void loop() {
       }
     }
     else if (ch == 'g') print_block_profile();
+    else if (ch == 'Z') render_selftest();  // 调试：自检向量拷贝/填充
     else if (ch == 'd') render_dbg_print();
-    else if (ch == 'm') {  // 轮流关掉一层图元，定位 ISR 开销
-      static uint32_t k_masks[12];
-      static const char *const k_name[12] = {"all",    "ripple", "sand",  "plant", "part",
-                                             "bubble", "fish",   "food",  "spark", "bar",
-                                             "text",   "none"};
-      static int mi = 0;
-      if (!k_masks[0]) {
-        k_masks[0] = 0xFFFFFFFFu;
-        for (int t = 0; t < 10; t++) k_masks[1 + t] = ~(1u << t);
-        k_masks[11] = 0u;
-      }
-      mi = (mi + 1) % 12;
-      render_set_dbg_mask(k_masks[mi]);
-      Serial.printf("[dbg] mask=%08lx off=%s\n", (unsigned long)k_masks[mi], k_name[mi]);
-    }
     else if (ch == 'M') {  // 调试：切换静音（屏幕上也有「声音」按钮）
       game_toggle_mute();
       Serial.printf("[buz] mute=%d\n", (int)buzzer_muted());
@@ -720,6 +717,39 @@ void loop() {
                   (unsigned long)render_bake_drop(), (unsigned long)render_bake_peak(), FISH_SPANS_MAX,
                   game_tod(), game_night());
     Serial.printf("[lb2] loops=%.0f/s\n", (s_loops - last_loops) / secs);
+    {
+      uint32_t gp[10], rp[20];
+      game_prof(gp, true);
+      render_prof(rp, true);
+      const uint32_t nn = s_loop_n ? s_loop_n : 1;
+      uint32_t bk[4];
+      game_bake_stat(bk, true);
+      Serial.printf("[pf] n=%lu upd=%lu pub=%lu | build=%lu hudrb=%lu | gf=%lu gw=%lu gs=%lu gsv=%lu gtot=%lu bf=%lu bp=%lu bakecall=%lu fgeo=%lu fcol=%lu | r: blk=%lu bgb=%lu row=%lu surf=%lu rip=%lu sand=%lu plnt=%lu part=%lu bub=%lu fish=%lu food=%lu spk=%lu bar=%lu txt=%lu hud=%lu tot=%lu fprep=%lu frow=%lu ftail=%lu | bk: rows=%lu gh=%lu gl=%lu sp=%lu\n",
+                    (unsigned long)nn,
+                    (unsigned long)(s_loop_upd_cc / nn / 240), (unsigned long)(s_loop_pub_cc / nn / 240),
+                    (unsigned long)(s_prof_build / nn / 240), (unsigned long)(s_prof_hudrb / nn / 240),
+                    (unsigned long)(gp[0] / nn / 240), (unsigned long)(gp[1] / nn / 240),
+                    (unsigned long)(gp[2] / nn / 240), (unsigned long)(gp[3] / nn / 240),
+                    (unsigned long)(gp[4] / nn / 240), (unsigned long)(gp[5] / nn / 240),
+                    (unsigned long)(gp[6] / nn / 240), (unsigned long)(gp[7] / nn / 240),
+                    (unsigned long)(gp[8] / nn / 240), (unsigned long)(gp[9] / nn / 240),
+                    (unsigned long)(rp[0] / nn / 240), (unsigned long)(rp[1] / nn / 240),
+                    (unsigned long)(rp[2] / nn / 240), (unsigned long)(rp[3] / nn / 240),
+                    (unsigned long)(rp[4] / nn / 240), (unsigned long)(rp[5] / nn / 240),
+                    (unsigned long)(rp[6] / nn / 240), (unsigned long)(rp[7] / nn / 240),
+                    (unsigned long)(rp[8] / nn / 240), (unsigned long)(rp[9] / nn / 240),
+                    (unsigned long)(rp[10] / nn / 240), (unsigned long)(rp[11] / nn / 240),
+                    (unsigned long)(rp[12] / nn / 240), (unsigned long)(rp[13] / nn / 240),
+                    (unsigned long)(rp[15] / nn / 240), (unsigned long)(rp[14] / nn / 240),
+                    (unsigned long)(rp[16] / nn / 240), (unsigned long)(rp[17] / nn / 240),
+                    (unsigned long)(rp[18] / nn / 240),
+                    (unsigned long)(bk[0] / nn), (unsigned long)(bk[1] / nn),
+                    (unsigned long)(bk[2] / nn), (unsigned long)(bk[3] / nn));
+      s_prof_build = 0;
+      s_prof_hudrb = 0;
+      s_loop_upd_cc = 0;
+      s_loop_pub_cc = 0;
+    }
     Serial.setTxTimeoutMs(0);
     last_loops = s_loops;
     s_max_cc = 0;
@@ -742,7 +772,7 @@ void loop() {
     last_bad = bf;
   }
 
-  // 不能在这里 delay(1)：一次要睡掉二十多毫秒，主循环就只剩 30Hz，比屏幕的 43Hz 还慢，
+  // 不能在这里 delay(1)：一次要睡掉十几毫秒，主循环就跟不上屏幕的 72.8Hz，
   // publish() 一帧只能跑一次，鱼的位置更新和显示对不上，看着就是抖/闪。
   // 改成只让出 CPU 不睡。
   yield();

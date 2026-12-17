@@ -15,8 +15,19 @@ static spi_device_handle_t s_spi = nullptr;
 // 每个 bounce buffer 的行数。必须能整除 640（驱动要求 fb_size % bb_size == 0）。
 // 16 行 = 15360 字节，两块共 30KB 内部 RAM。
 // 试过 32 行：帧虽然完整，但单次 DMA 传输 30KB 太慢，整帧被拖到 40fps，
-// 所以还是 16 行 + 把 ISR 压到 3.3 cyc/px 更划算。
+// 所以还是 16 行 + 把 ISR 压到 4 cyc/px 左右更划算。
 #define BB_LINES 16
+
+// ST7701 面板时序（Waveshare 2.8B 示例参数）：行 480+8+10+50=548，场 640+2+18+8=668。
+// 以前用的 10/70/60 与 10/20/20（行 620、场 690）消隐更长，同样 PCLK 下刷新率更低。
+#define LCD_HSYNC_PW 8
+#define LCD_HSYNC_BP 10
+#define LCD_HSYNC_FP 50
+#define LCD_VSYNC_PW 2
+#define LCD_VSYNC_BP 18
+#define LCD_VSYNC_FP 8
+#define LCD_H_TOTAL (LCD_H_RES + LCD_HSYNC_PW + LCD_HSYNC_BP + LCD_HSYNC_FP)
+#define LCD_V_TOTAL (LCD_V_RES + LCD_VSYNC_PW + LCD_VSYNC_BP + LCD_VSYNC_FP)
 
 static uint32_t s_req_pclk = 0;
 static volatile uint32_t s_vsync_cnt = 0;
@@ -125,12 +136,12 @@ static bool rgb_panel_init(uint32_t pclk_hz) {
   cfg.timings.pclk_hz = pclk_hz;
   cfg.timings.h_res = LCD_H_RES;
   cfg.timings.v_res = LCD_V_RES;
-  cfg.timings.hsync_pulse_width = 10;
-  cfg.timings.hsync_back_porch = 70;
-  cfg.timings.hsync_front_porch = 60;
-  cfg.timings.vsync_pulse_width = 10;
-  cfg.timings.vsync_back_porch = 20;
-  cfg.timings.vsync_front_porch = 20;
+  cfg.timings.hsync_pulse_width = LCD_HSYNC_PW;
+  cfg.timings.hsync_back_porch = LCD_HSYNC_BP;
+  cfg.timings.hsync_front_porch = LCD_HSYNC_FP;
+  cfg.timings.vsync_pulse_width = LCD_VSYNC_PW;
+  cfg.timings.vsync_back_porch = LCD_VSYNC_BP;
+  cfg.timings.vsync_front_porch = LCD_VSYNC_FP;
   cfg.timings.flags.pclk_active_neg = 0;
   cfg.data_width = 16;
   cfg.bits_per_pixel = 16;
@@ -217,9 +228,14 @@ uint32_t display_actual_pclk() {
 // 理论刷新率 = PCLK / (h_total * v_total)
 uint32_t display_refresh_hz() {
   uint32_t pclk = display_actual_pclk();
-  uint32_t h_total = LCD_H_RES + 10 + 70 + 60;
-  uint32_t v_total = LCD_V_RES + 10 + 20 + 20;
-  return pclk / (h_total * v_total);
+  return pclk / (LCD_H_TOTAL * LCD_V_TOTAL);
+}
+
+// 一个 16 行块被 DMA 读走的时间（us）：ISR 必须在这段时间内把下一块填好，否则撕屏
+uint32_t display_block_us() {
+  uint32_t pclk = display_actual_pclk();
+  if (!pclk) return 0;
+  return (uint32_t)((uint64_t)BB_LINES * LCD_H_TOTAL * 1000000u / pclk);
 }
 
 uint32_t display_vsync_count() { return s_vsync_cnt; }
