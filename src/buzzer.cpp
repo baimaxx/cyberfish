@@ -257,7 +257,17 @@ void buzzer_sfx(int id) {
   xTaskNotifyGive(s_task);
 }
 
-void buzzer_set_mute(bool m) { s_mute = m; }
+void buzzer_set_mute(bool m) {
+  s_mute = m;
+  if (!m) return;
+  // 静音立刻生效：正在响的配乐马上收尾，排队的音效和待弹单音一并丢掉
+  s_abort = true;
+  portENTER_CRITICAL(&s_spin);
+  s_qn = 0;
+  s_note_pend = false;
+  s_busy = false;
+  portEXIT_CRITICAL(&s_spin);
+}
 bool buzzer_muted() { return s_mute; }
 
 bool buzzer_busy() { return s_busy; }

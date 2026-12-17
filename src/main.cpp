@@ -373,6 +373,7 @@ void setup() {
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, I2C_FREQ);
   Wire.setTimeOut(50);
   if (!exio_init()) Serial.println("[exio] TCA9554 init failed");
+  pinMode(PIN_BTN_BOOT, INPUT_PULLUP);  // BOOT 键：按一下切换静音/出声
   buzzer_init();
 
   render_init();
@@ -528,6 +529,24 @@ void loop() {
     if (pused > s_poll_max) s_poll_max = pused;
   }
   if (borrowed) buzzer_bus_release();
+
+  // ---- BOOT 键：按一下切换静音/出声 ----
+  {
+    static bool s_boot_raw = false, s_boot_stable = false;
+    static uint32_t s_boot_ms = 0;
+    const uint32_t t = millis();
+    const bool raw = digitalRead(PIN_BTN_BOOT) == LOW;
+    if (raw != s_boot_raw) {  // 电平变了：重新计消抖时间
+      s_boot_raw = raw;
+      s_boot_ms = t;
+    } else if (raw != s_boot_stable && t - s_boot_ms >= 20) {
+      s_boot_stable = raw;
+      if (s_boot_stable) {
+        game_toggle_mute();
+        if (!buzzer_muted()) buzzer_sfx(SFX_BTN);  // 打开声音时响一声，确认生效
+      }
+    }
+  }
 
   // ---- 串口 ----
   static bool want_stats = false;

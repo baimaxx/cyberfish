@@ -41,6 +41,7 @@ static const int LCD_DATA_PINS[16] = {
 #define PIN_TP_INT 16
 
 // ---------------- 其它外设 ----------------
+#define PIN_BTN_BOOT 0  // BOOT 键，按下接地
 #define PIN_BAT_ADC 4
 #define QMI8658_ADDR 0x6B
 #define PCF85063_ADDR 0x51
