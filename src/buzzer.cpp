@@ -4,34 +4,132 @@
 #include "i2c.h"
 
 #include <Arduino.h>
+#include <ctype.h>
+#include <stdlib.h>
+#include <string.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
 struct Sfx {
   const uint16_t *n;  // (Hz, ms) 交替，Hz=0 是静音
   int cnt;
+  const char *rtttl;  // 非空时改播 RTTTL 简谱，n/cnt 不用
+};
+
+struct Note {
+  uint16_t hz;  // 0 = 休止
+  uint16_t ms;
 };
 
 // 蜂鸣器挂在 TCA9554 上，每次翻转都要走一次 400kHz I2C 写（70~150us）。
-// 所以只能用半周期远大于这个开销的频率——表里一律不超过 1000Hz，
-// 再高写延迟就占了半个周期，听起来就是一片刺啦声。
+// 所以只能用半周期远大于这个开销的频率——普通音效不超过 1000Hz；
+// 配乐里最高的 G6(1568Hz) 半周期 318us 也够一次翻转，再高就降八度。
 static const uint16_t S_ALERT[] = {440, 90, 0, 40, 440, 90, 0, 40, 440, 140};
 static const uint16_t S_BTN[] = {880, 24, 988, 24};
 static const uint16_t S_SHAKE[] = {200, 60, 160, 60, 220, 60, 180, 90};
-static const uint16_t S_DIE[] = {392, 120, 330, 120, 262, 240};
-static const uint16_t S_REVIVE[] = {392, 60, 494, 60, 587, 60, 784, 130};
 static const uint16_t S_BOOT[] = {392, 80, 523, 80, 659, 80, 784, 80, 988, 220};
 static const uint16_t S_WATER[] = {300, 90, 400, 90, 500, 90, 600, 90, 700, 160};
-static const uint16_t S_LEVEL[] = {659, 70, 784, 70, 988, 70, 988, 190};
 // 欢乐颂第一句：E E F G | G F E D | C C D E | E. D D，一八分音符 170ms
 static const uint16_t S_ODE[] = {330, 170, 330, 170, 349, 170, 392, 170, 392, 170, 349, 170,
                                  330, 170, 294, 170, 262, 170, 262, 170, 294, 170, 330, 170,
                                  330, 255, 294, 85,  294, 340};
 
+// 事件配乐用 RTTTL 简谱写（诺基亚铃声记法）：d=默认时值 o=默认八度 b=速度，冒号后是音符
+// 超级玛丽死亡曲：C5 C#5 D5 三个短音，停顿后 B4 F5 F5 F5 E5 D5 C5 E4 E4 C4，约 3.3 秒
+static const char R_DIE[] =
+    "die:d=32,o=4,b=355:c.5,p,c#.5,p,16d.5,p,2p,1p,8b.,p.,8f.5,p.,4p,"
+    "8f.5,p.,4f5,16p,4e5,16p,4d5,16p,8c.5,p.,8e.,p.,4p,8e.,p.,8c.,p.";
+// 超级玛丽 1-up：E5 G5 E6 C6 D6 G6，约 0.75 秒
+static const char R_LIFE[] =
+    "life:d=8,o=4,b=450:e.5,32p.,g.5,32p.,e.6,32p.,c.6,32p.,d.6,32p.,g.6,32p.";
+// 超级玛丽金币：B5 → E6，约 0.36 秒
+static const char R_COIN[] = "coin:d=8,o=5,b=250:b,4e6";
+
 static const Sfx SFX[SFX_COUNT] = {
-    {S_ALERT, 10}, {S_BTN, 4},    {S_SHAKE, 8},  {S_DIE, 6},   {S_REVIVE, 8},
-    {S_BOOT, 10},  {S_WATER, 10}, {S_LEVEL, 8},  {S_ODE, 30},
+    {S_ALERT, 10, nullptr}, {S_BTN, 4, nullptr},    {S_SHAKE, 8, nullptr},
+    {nullptr, 0, R_DIE},    {nullptr, 0, R_LIFE},   {S_BOOT, 10, nullptr},
+    {S_WATER, 10, nullptr}, {nullptr, 0, R_COIN},   {S_ODE, 30, nullptr},
 };
+
+static constexpr int MAX_TUNE = 64;
+static constexpr int MAX_HZ = 1600;
+static Note s_tune[MAX_TUNE];
+
+// 解析 RTTTL：name:d=4,o=5,b=120:8e6,4c,...
+// 音高和时值全用整数查表算，不碰浮点——蜂鸣器任务只有 2KB 栈
+static int parse_rtttl(const char *s, Note *out, int max) {
+  const char *defs = strchr(s, ':');
+  if (!defs) return 0;
+  const char *notes = strchr(defs + 1, ':');
+  if (!notes) return 0;
+  defs++;
+  notes++;
+
+  int def_dur = 4, def_oct = 5, bpm = 120;
+  while (defs < notes) {
+    const char *eq = static_cast<const char *>(memchr(defs, '=', notes - defs));
+    if (eq) {
+      const int val = atoi(eq + 1);
+      switch (*defs) {
+        case 'd': def_dur = val; break;
+        case 'o': def_oct = val; break;
+        case 'b': bpm = val; break;
+        default: break;
+      }
+    }
+    const char *comma = static_cast<const char *>(memchr(defs, ',', notes - defs));
+    defs = comma ? comma + 1 : notes;
+  }
+  if (bpm < 1) bpm = 1;
+
+  int count = 0;
+  const char *p = notes;
+  while (*p && count < max) {
+    while (*p == ',' || *p == ' ') p++;
+    if (!*p) break;
+    const char *end = strchr(p, ',');
+    if (!end) end = p + strlen(p);
+
+    const char *t = p;
+    int dur = 0;
+    while (t < end && isdigit(static_cast<unsigned char>(*t))) dur = dur * 10 + (*t++ - '0');
+    char name = t < end ? static_cast<char>(tolower(static_cast<unsigned char>(*t++))) : 'p';
+    bool sharp = false;
+    if (t < end && (*t == '#' || *t == '_')) {
+      sharp = true;
+      t++;
+    }
+    bool dotted = false;
+    if (t < end && *t == '.') {
+      dotted = true;
+      t++;
+    }
+    int oct = def_oct;
+    if (t < end && isdigit(static_cast<unsigned char>(*t))) oct = *t++ - '0';
+    if (t < end && *t == '.') dotted = true;  // 也认 e.5 这种把附点写在八度前的写法
+
+    if (dur <= 0) dur = def_dur;
+    // 全音符 = 60000/bpm 毫秒，四分音符是全音符的 1/4，附点再乘 1.5
+    out[count].ms = static_cast<uint16_t>((dotted ? 360000 : 240000) / (dur * bpm));
+
+    uint16_t hz = 0;
+    if (name >= 'a' && name <= 'g') {
+      static const uint8_t kSemi[7] = {9, 11, 0, 2, 4, 5, 7};  // a b c d e f g
+      static const uint16_t kC4[12] = {262, 277, 294, 311, 330, 349,
+                                       370, 392, 415, 440, 466, 494};
+      // 标准 RTTTL 八度：o=4 的 c 是中央 C（262Hz），midi 69 是 A4=440Hz
+      const int midi = kSemi[name - 'a'] + (sharp ? 1 : 0) + (oct + 1) * 12;
+      const int sh = midi / 12 - 5;
+      int f = sh >= 0 ? kC4[midi % 12] << sh : kC4[midi % 12] >> -sh;
+      while (f > MAX_HZ) f >>= 1;  // 半周期不够一次 I2C 翻转的音降八度
+      hz = static_cast<uint16_t>(f);
+    }
+    out[count].hz = hz;
+    count++;
+    p = end;
+  }
+  return count;
+}
 
 static portMUX_TYPE s_spin = portMUX_INITIALIZER_UNLOCKED;
 static int8_t s_queue[4];
@@ -54,9 +152,19 @@ static void bus_gap() {
   s_bus_hold = false;
 }
 
+// 休止和长停顿：拆成小段睡，每段都能被抢占、也能把 I2C 让给主循环。
+// 死亡曲中间有近 1 秒的停顿，整段 vTaskDelay 的话这期间按屏幕会没反应
+static void rest(int ms) {
+  const uint32_t t_end = micros() + (uint32_t)ms * 1000u;
+  while (!s_abort && (int32_t)(t_end - micros()) > 0) {
+    bus_gap();
+    vTaskDelay(pdMS_TO_TICKS(8));
+  }
+}
+
 static void tone(int hz, int ms) {
   if (hz <= 0) {
-    vTaskDelay(pdMS_TO_TICKS(ms));
+    rest(ms);
     return;
   }
   const int half = 500000 / hz;
@@ -120,9 +228,17 @@ static void buzzer_task(void *) {
       }
       s_abort = false;
       const Sfx *s = &SFX[id];
-      for (int i = 0; i < s->cnt; i += 2) {
-        tone(s->n[i], s->n[i + 1]);
-        bus_gap();
+      if (s->rtttl) {
+        const int n = parse_rtttl(s->rtttl, s_tune, MAX_TUNE);
+        for (int i = 0; i < n && !s_abort; i++) {
+          tone(s_tune[i].hz, s_tune[i].ms);
+          bus_gap();
+        }
+      } else {
+        for (int i = 0; i < s->cnt && !s_abort; i += 2) {
+          tone(s->n[i], s->n[i + 1]);
+          bus_gap();
+        }
       }
     }
   }
