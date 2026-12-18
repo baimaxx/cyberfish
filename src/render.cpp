@@ -24,7 +24,7 @@ extern "C" void fast_fill_iram(uint16_t *dst, uint16_t color, int px);
 #define RAY_BANDS 3
 
 // ---------------- 内部 RAM 数据 ----------------
-// 半弦长表：HALF(r, dy) = sqrt(r^2-dy^2)。半径做到 60，再加 3px 光晕刚好不越界；
+// 半弦长表：HALF(r, dy) = sqrt(r^2-dy^2)。半径做到 60，鱼身半径封顶就是 60；
 // 体长上限的鱼最粗处半径也只有十几像素。表开大了内部 RAM 就不够分给 HUD 缓存。
 #define HALF_R 64
 #define HALF(r, dy) s_half[((r) << 6) | (dy)]
@@ -37,7 +37,7 @@ static volatile uint32_t s_frame = 0;
 static volatile uint32_t s_bin_ovf = 0;
 static uint16_t s_fpool_peak = 0;
 
-// 鱼/水草烘焙用的暂存（6*FISH_ROWS + 4*PLANT_ROWS 个 int16）放 PSRAM：
+// 鱼/水草烘焙用的暂存（4*FISH_ROWS + 4*PLANT_ROWS 个 int16）放 PSRAM：
 // 只有主循环用，放内部 RAM 会挤掉 LCD 驱动的 bounce buffer
 static int16_t *s_bake_buf = nullptr;
 
@@ -172,49 +172,6 @@ static inline void IRAM_ATTR put_px_in(uint16_t *row, int x, uint16_t c) {
   else *pw = (*pw & 0xFFFF0000u) | c;
 }
 
-// 单像素加亮：水草光晕只有 1~2 个像素宽，通道量由调用方算好传进来
-static inline void IRAM_ATTR add_px_in(uint16_t *row, int x, uint32_t gr, uint32_t gg, uint32_t gb) {
-  uint32_t *pw = (uint32_t *)(row + (x & ~1));
-  const uint32_t w = *pw;
-  const int sh = (x & 1) << 4;
-  const uint32_t px = (w >> sh) & 0xFFFFu;
-  uint32_t r = ((px >> 11) & 31) + gr;
-  uint32_t g = (px & 0x07E0) + gg;
-  uint32_t b = (px & 0x001F) + gb;
-  if (r > 31) r = 31;
-  if (g > 0x07E0) g = 0x07E0;
-  if (b > 31) b = 31;
-  *pw = (w & ~(0xFFFFu << sh)) | (((r << 11) | g | b) << sh);
-}
-
-// x 为偶数的相邻两像素同在一个整字里，一次读改写同时加亮
-static inline void IRAM_ATTR add_word2_at(uint16_t *row, int x, uint32_t gr, uint32_t gg, uint32_t gb) {
-  uint32_t *pw = (uint32_t *)(row + x);
-  const uint32_t w = *pw;
-  uint32_t r0 = ((w >> 11) & 31) + gr, g0 = (w & 0x07E0) + gg, b0 = (w & 0x001F) + gb;
-  uint32_t r1 = ((w >> 27) & 31) + gr, g1 = ((w >> 16) & 0x07E0) + gg, b1 = ((w >> 16) & 0x001F) + gb;
-  if (r0 > 31) r0 = 31;
-  if (g0 > 0x07E0) g0 = 0x07E0;
-  if (b0 > 31) b0 = 31;
-  if (r1 > 31) r1 = 31;
-  if (g1 > 0x07E0) g1 = 0x07E0;
-  if (b1 > 31) b1 = 31;
-  *pw = ((r0 << 11) | g0 | b0) | (((r1 << 11) | g1 | b1) << 16);
-}
-
-// 水草左右两侧光晕合成一次调用：放进 plant_row 内联会让它寄存器溢出、逐像素循环里
-// 反复读写栈；通道量也只算一次。
-static void __attribute__((noinline)) IRAM_ATTR add_rims(uint16_t *row, int xl, int lw, int xr, int rw,
-                                                         uint16_t gc) {
-  const uint32_t gr = (gc >> 11) & 31, gg = gc & 0x07E0, gb = gc & 0x001F;
-  if (lw == 2 && !(xl & 1)) add_word2_at(row, xl, gr, gg, gb);
-  else
-    for (int x = xl; x < xl + lw; x++) add_px_in(row, x, gr, gg, gb);
-  if (rw == 2 && !(xr & 1)) add_word2_at(row, xr, gr, gg, gb);
-  else
-    for (int x = xr; x < xr + rw; x++) add_px_in(row, x, gr, gg, gb);
-}
-
 // 加亮：光晕 / 涟漪 / 浮游粒子。段已裁好屏内时用 add_span_raw，省掉边界判断。
 // 16 位写会被编译器的 PSRAM 缓存勘误补丁插上 memw 屏障，逐像素写很慢；
 // 起点对齐到偶数后按 32 位一次算两个像素，像素值与原逐像素写法完全一致。
@@ -271,9 +228,32 @@ static inline void IRAM_ATTR add_span(uint16_t *row, int x0, int x1, uint16_t c)
   add_span_raw(row, x0, x1, c);
 }
 
-// 单独成函数：鱼/水草行内两段光晕内联进来会撑爆寄存器，整行函数的其余路径跟着大量溢出
-static void __attribute__((noinline)) IRAM_ATTR add_span_fn(uint16_t *row, int x0, int x1, uint16_t c) {
-  add_span_raw(row, x0, x1, c);
+// 光晕两层都用按位或叠亮：32 位整字一次处理两个像素，没有逐通道加法和饱和判断，
+// 也不会把亮背景顶到溢出；坐标已裁到屏内。
+static inline __attribute__((always_inline)) void IRAM_ATTR or_span_raw(uint16_t *row, int x0, int x1,
+                                                                         uint16_t c) {
+  uint16_t *p = row + x0;
+  int n = x1 - x0 + 1;
+  if (x0 & 1) {
+    uint32_t *pw = (uint32_t *)(p - 1);
+    store32(pw, *pw | ((uint32_t)c << 16));
+    p++;
+    n--;
+  }
+  const uint32_t cc = ((uint32_t)c << 16) | c;
+  const int k = n >> 1;
+  uint32_t *q = (uint32_t *)p;
+  for (int i = 0; i < k; i++) q[i] |= cc;
+  if (n & 1) {
+    uint32_t *pw = q + k;
+    store32(pw, *pw | c);
+  }
+}
+
+static void __attribute__((noinline)) IRAM_ATTR or_sides(uint16_t *row, int xl, int wl, int xr, int wr,
+                                                         uint16_t c) {
+  if (wl) or_span_raw(row, xl, xl + wl - 1, c);
+  if (wr) or_span_raw(row, xr, xr + wr - 1, c);
 }
 
 // 把参考行的一段拷进目标行：长段直接走向量拷贝，短段按 32 位补齐后整字拷贝
@@ -379,9 +359,7 @@ int render_bake_fish(Snapshot *s, FishSnap *o) {
   const int y0 = o->y0;
   int16_t *rb0 = s_bake_buf;
   int16_t *rb1 = rb0 + FISH_ROWS;
-  int16_t *rg0 = rb1 + FISH_ROWS;
-  int16_t *rg1 = rg0 + FISH_ROWS;
-  int16_t *rh0 = rg1 + FISH_ROWS;
+  int16_t *rh0 = rb1 + FISH_ROWS;
   int16_t *rh1 = rh0 + FISH_ROWS;
   int fy0[3], fy1[3];  // 每个鳍的纵向范围：行不在范围里的直接跳过三角形扫描
   for (int k = 0; k < o->nfin; k++) {
@@ -397,11 +375,10 @@ int render_bake_fish(Snapshot *s, FishSnap *o) {
   const uint32_t z0 = xthal_get_ccount();
   for (int r = 0; r < rows; r++) {
     rb0[r] = 32767; rb1[r] = -32768;
-    rg0[r] = 32767; rg1[r] = -32768;
     rh0[r] = 32767; rh1[r] = -32768;
   }
 
-  // 轮廓和光晕：dy <= r 的行才有；光晕只在这段行里向两侧多伸 glow 像素
+  // 轮廓：dy <= r 的行才有
   for (int i = 0; i < SPINE_N; i++) {
     const int cy = o->sy[i], rad = o->sr[i], x = o->sx[i];
     int r0 = cy - rad - y0, r1 = cy + rad - y0;
@@ -413,11 +390,6 @@ int render_bake_fish(Snapshot *s, FishSnap *o) {
       const int h = HALF(rad, dy);
       if (x - h < rb0[rr]) rb0[rr] = x - h;
       if (x + h > rb1[rr]) rb1[rr] = x + h;
-      if (o->glow) {
-        const int hg = HALF(rad + o->glow, dy);
-        if (x - hg < rg0[rr]) rg0[rr] = x - hg;
-        if (x + hg > rg1[rr]) rg1[rr] = x + hg;
-      }
     }
   }
   // 背部高光：圆心上移、半径约 0.3r。相邻脊盘间距是体长的 0.093 倍，比这个椭圆的高度大，
@@ -464,16 +436,16 @@ int render_bake_fish(Snapshot *s, FishSnap *o) {
     const int bx0 = rb0[r], bx1 = rb1[r];
     int gx0 = 0, gwl = 0, gx1 = 0, gwr = 0;
     if (bx0 <= bx1) {
-      // 光晕段先算好放行头里，ISR 先加亮它再盖不透明鱼身（和从前的段顺序一致）
-      if (o->glow && rg0[r] <= rg1[r]) {
-        const int lx0 = rg0[r] < 0 ? 0 : rg0[r];
-        const int lx1 = bx0 - 1 > SCR_W - 1 ? SCR_W - 1 : bx0 - 1;
-        const int rx0 = bx1 + 1 < 0 ? 0 : bx1 + 1;
-        const int rx1 = rg1[r] > SCR_W - 1 ? SCR_W - 1 : rg1[r];
-        gx0 = lx0;
-        gwl = lx1 >= lx0 ? lx1 - lx0 + 1 : 0;
-        gx1 = rx0;
-        gwr = rx1 >= rx0 ? rx1 - rx0 + 1 : 0;
+      // 内层亮光紧贴鱼身左右各至多 2px；外层淡光宽度在 o->glow 里，ISR 往外接着画
+      if (o->glow) {
+        int cb0 = bx0 < 0 ? 0 : bx0;
+        int cb1 = bx1 > SCR_W - 1 ? SCR_W - 1 : bx1;
+        if (cb0 <= cb1) {
+          gx0 = cb0 >= 2 ? cb0 - 2 : 0;
+          gwl = cb0 - gx0;
+          gx1 = cb1 + 1;
+          gwr = cb1 <= SCR_W - 3 ? 2 : (SCR_W - 1 - cb1);
+        }
       }
       // 先把整条轮廓铺成描边色，再逐节填内部：相邻圆盘互相盖住对方的描边，
       // 只剩最外一圈是描边。逐节各画各的描边会把鱼画成一串圆环。
@@ -640,22 +612,27 @@ static void __attribute__((noinline)) IRAM_ATTR fish_row(uint16_t *row, int y, c
   const uint32_t *p = pool + f->row_off[r];
   const uint32_t h = *p++;
   const int nr = FROW_NR(h);
+  const int xg = FROW_XG(h);
   const int wl = FROW_WL(h);
+  const int xs = FROW_XS(h);
   const int wr = FROW_WR(h);
-  if (wl | wr) {  // 光晕先加亮（在鱼身下面），坐标烘的时候已经裁到屏内
-    if (skip_glow) {
-      s_deg[2]++;
-    } else {
-      const uint16_t c = f->pal[FP_GLOW];
-      if (wl) {
-        const int x = FROW_XG(h);
-        add_span_fn(row, x, x + wl - 1, c);
-      }
-      if (wr) {
-        const int x = FROW_XS(h);
-        add_span_fn(row, x, x + wr - 1, c);
+  if (wl | wr) {
+    // 外层淡光画在内层外面，预算降级时先跳过；内层亮光始终画
+    const int gw = f->glow;
+    if (gw) {
+      int oxl = xg - gw;
+      if (oxl < 0) oxl = 0;
+      const int wxl = xg - oxl;
+      const int oxr = xs + wr;
+      int exr = oxr + gw;
+      if (exr > SCR_W) exr = SCR_W;
+      const int wxr = exr - oxr;
+      if (wxl | wxr) {
+        if (skip_glow) s_deg[2]++;
+        else or_sides(row, oxl, wxl, oxr, wxr, f->pal[FP_GLOW_OUT]);
       }
     }
+    or_sides(row, xg, wl, xs, wr, f->pal[FP_GLOW]);
   }
   for (int k = 0; k < nr; k++) {
     const uint32_t rh = *p++;
@@ -674,7 +651,7 @@ int render_bake_plant(PlantSnap *o, const int16_t *sx, const int16_t *sy, const 
   if (rows < 1 || rows > PLANT_ROWS) return 0;
 
   // 逐行边界按圆盘展开：每个圆盘只碰自己覆盖的行，比每行扫 12 个圆盘少一个数量级
-  int16_t *pb0 = s_bake_buf + 6 * FISH_ROWS;
+  int16_t *pb0 = s_bake_buf + 4 * FISH_ROWS;
   int16_t *pb1 = pb0 + PLANT_ROWS;
   int16_t *ph0 = pb1 + PLANT_ROWS;
   int16_t *ph1 = ph0 + PLANT_ROWS;
@@ -716,7 +693,6 @@ int render_bake_plant(PlantSnap *o, const int16_t *sx, const int16_t *sy, const 
       }
     }
   }
-  const int gw = o->glow;
   for (int r = 0; r < rows; r++) {
     uint32_t v = 0;
     const int rx0 = pb0[r], rx1 = pb1[r];
@@ -738,13 +714,9 @@ int render_bake_plant(PlantSnap *o, const int16_t *sx, const int16_t *sy, const 
         }
       }
       int lw = 0, rw = 0;
-      if (gw) {
-        int a = bx0 - gw;
-        if (a < 0) a = 0;
-        if (bx0 - 1 >= a) lw = bx0 - a;
-        int b = bx1 + gw;
-        if (b > SCR_W - 1) b = SCR_W - 1;
-        if (b >= bx1 + 1) rw = b - bx1;
+      if (o->glow) {
+        lw = bx0 >= 2 ? 2 : bx0;
+        rw = bx1 <= SCR_W - 3 ? 2 : (SCR_W - 1 - bx1);
       }
       const int rl = rx0 >= 0 && rx0 < SCR_W ? 1 : 0;
       const int rr = rx1 >= 0 && rx1 < SCR_W ? 1 : 0;
@@ -769,8 +741,22 @@ static void __attribute__((noinline)) IRAM_ATTR plant_row(uint16_t *row, int y, 
   const int lw = PROW_LW(v);
   const int rw = PROW_RW(v);
   if (lw | rw) {
-    if (skip_glow) s_deg[2]++;
-    else add_rims(row, bx0 - lw, lw, bx0 + bw, rw, p->cglow);
+    const int gw = p->glow;
+    if (gw) {  // 外层淡光紧接在内层外面，预算降级时先跳过；内层亮光始终画
+      const int l_in = bx0 - lw;
+      int oxl = l_in - gw;
+      if (oxl < 0) oxl = 0;
+      const int wxl = l_in - oxl;
+      const int oxr = bx0 + bw + rw;
+      int exr = oxr + gw;
+      if (exr > SCR_W) exr = SCR_W;
+      const int wxr = exr - oxr;
+      if (wxl | wxr) {
+        if (skip_glow) s_deg[2]++;
+        else or_sides(row, oxl, wxl, oxr, wxr, p->cglow_out);
+      }
+    }
+    or_sides(row, bx0 - lw, lw, bx0 + bw, rw, p->cglow);
   }
   fill_pre(row, bx0, bw, p->cbody);
   // 描边只占两端各一个像素，直接盖，不用再铺一遍；被屏幕边缘裁掉的那端不描
@@ -1471,7 +1457,7 @@ void render_alloc_hud() {
 // 烘焙暂存（3.2KB）放 PSRAM：实测放内部 RAM 反而慢约 50%（内部 SRAM 要留给 LCD DMA
 // 的 bounce buffer 和 ISR 热数据）。display_init 之后才分配，不和启动堆抢。
 void render_alloc_bake() {
-  s_bake_buf = (int16_t *)heap_caps_malloc(sizeof(int16_t) * (6 * FISH_ROWS + 4 * PLANT_ROWS),
+  s_bake_buf = (int16_t *)heap_caps_malloc(sizeof(int16_t) * (4 * FISH_ROWS + 4 * PLANT_ROWS),
                                            MALLOC_CAP_SPIRAM);
   if (!s_bake_buf) Serial.println("[render] 烘焙暂存没拿到 PSRAM");
 }

@@ -423,7 +423,7 @@ void setup() {
                 (unsigned)(2 * sizeof(Snapshot)), (unsigned)(2 * FISH_POOL_WORDS * 4),
                 (unsigned)((HUD_CACHE_Y1 + SCR_H - HUD_CACHE_Y2) * SCR_W * 2),
                 (unsigned)(2 * BOUNCE_LINES * SCR_W * 2),
-                (unsigned)(sizeof(int16_t) * (6 * FISH_ROWS + 4 * PLANT_ROWS)));
+                (unsigned)(sizeof(int16_t) * (4 * FISH_ROWS + 4 * PLANT_ROWS)));
   Serial.printf("[lcd] pclk=%lu Hz  refresh=%lu Hz  internal_free=%u\n",
                 (unsigned long)display_actual_pclk(), (unsigned long)display_refresh_hz(),
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));

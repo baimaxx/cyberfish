@@ -90,20 +90,22 @@ static const uint16_t COL_BTN_HI = rgb565(44, 96, 138);
 static const uint16_t COL_PANEL = rgb565(10, 16, 28);
 static const uint16_t COL_HEART = rgb565(255, 96, 140);
 static const uint16_t COL_SPARK = rgb565(255, 240, 180);
+static const uint16_t COL_GLOW = rgb565(130, 225, 255);  // 鱼身内层亮光：偏青白的亮色
+static const uint16_t COL_GLOW_OUT = rgb565(44, 104, 144);  // 外层淡光：偏低饱和的青蓝，和外层拉开层次
 static const uint16_t MURK = rgb565(96, 88, 44);
 
 struct Pal {
   uint16_t wtop, wbot, ray, surf, air, sand, hud;
 };
 
-static const Pal PAL_DAY = {rgb565(26, 150, 196), rgb565(4, 22, 58),   rgb565(150, 230, 255),
-                            rgb565(210, 248, 255), rgb565(8, 12, 22),  rgb565(64, 58, 82),
+static const Pal PAL_DAY = {rgb565(14, 96, 138),  rgb565(2, 12, 38),  rgb565(95, 190, 225),
+                            rgb565(190, 240, 255), rgb565(8, 12, 22),  rgb565(48, 44, 66),
                             rgb565(6, 10, 18)};
-static const Pal PAL_NIGHT = {rgb565(8, 44, 104),   rgb565(2, 6, 26),    rgb565(70, 130, 230),
-                              rgb565(140, 190, 255), rgb565(3, 4, 10),   rgb565(26, 26, 44),
-                              rgb565(3, 5, 12)};
-static const Pal PAL_NEON = {rgb565(70, 24, 140),   rgb565(12, 4, 44),   rgb565(255, 90, 220),
-                             rgb565(255, 190, 255), rgb565(5, 2, 12),    rgb565(44, 22, 66),
+static const Pal PAL_NIGHT = {rgb565(5, 26, 68),   rgb565(1, 4, 18),   rgb565(40, 88, 170),
+                              rgb565(130, 190, 255), rgb565(2, 2, 8),   rgb565(16, 16, 30),
+                              rgb565(2, 3, 10)};
+static const Pal PAL_NEON = {rgb565(44, 16, 98),   rgb565(8, 2, 28),   rgb565(190, 60, 170),
+                             rgb565(255, 190, 255), rgb565(5, 2, 12),   rgb565(32, 14, 48),
                              rgb565(6, 2, 14)};
 
 static Pal pal_blend(const Pal &a, const Pal &b, int t) {
@@ -1774,12 +1776,14 @@ static void build_plant(Snapshot *s, int i, float wave) {
     o->chi = rgb565(112, 122, 152);
     o->glow = 0;
     o->cglow = 0;
+    o->cglow_out = 0;
   } else {
     o->cbody = hsv565(p->hue, 0.72f, 0.72f);
     o->crim = hsv565(p->hue, 0.5f, 1.0f);
     o->chi = hsv565(p->hue, 0.3f, 1.0f);
-    o->glow = p->kind == 2 ? 2 : 0;
-    o->cglow = dim565(o->cbody, 70);
+    o->glow = p->kind == 2 ? 4 : 3;  // 珊瑚大一圈，海草 3px
+    o->cglow = lerp565(o->cbody, COL_WHITE, 130);
+    o->cglow_out = dim565(lerp565(o->cbody, COL_WHITE, 60), 170);
   }
   if (y0 < (int)s_water_y + 6) y0 = (int)s_water_y + 6;  // 注水时只画泡在水里的部分
   if (y0 > y1) return;
@@ -1885,7 +1889,7 @@ static void build_fish(Snapshot *s, Fish *f) {
   }
   // 描边跟着体长走：9px 的鱼半径才 1px，描边会把整个身体吃光，所以不描
   o->rim = L < 16.0f ? 0 : (L < 50.0f ? 1 : (L < 110.0f ? 2 : 3));
-  o->glow = (uint8_t)(L < 24.0f ? 0 : (f->depth > 0.55f ? 3 : (f->depth > 0.35f ? 2 : 0)));
+  o->glow = (uint8_t)(L < 24.0f ? 0 : (f->depth > 0.55f ? 5 : (f->depth > 0.35f ? 3 : 0)));
   o->nfin = 3;
   o->ghost = f->ghost;
 
@@ -1899,10 +1903,11 @@ static void build_fish(Snapshot *s, Fish *f) {
     if (band_mask & (1 << k)) c = kd.band;
     o->pal[FP_DISC + k] = c;
   }
-  o->pal[FP_RIM] = kd.rim;
-  o->pal[FP_HI] = kd.hi;
+  o->pal[FP_RIM] = lerp565(kd.rim, COL_WHITE, 88);  // 描边提亮，暗水里轮廓更清楚
+  o->pal[FP_HI] = lerp565(kd.hi, COL_WHITE, 48);
   for (int k = 0; k < 3; k++) o->pal[FP_FIN + k] = kd.fin[k];
-  o->pal[FP_GLOW] = dim565(kd.body0, 90);
+  o->pal[FP_GLOW] = COL_GLOW;
+  o->pal[FP_GLOW_OUT] = COL_GLOW_OUT;
   o->pal[FP_EYE] = COL_WHITE;
   o->pal[FP_PUPIL] = rgb565(8, 12, 28);
   // 心情改发色：开心往白里提亮，低落整体压暗
@@ -1912,7 +1917,8 @@ static void build_fish(Snapshot *s, Fish *f) {
     for (int k = 0; k < 3; k++) o->pal[FP_FIN + k] = lerp565(o->pal[FP_FIN + k], COL_WHITE, t);
     o->pal[FP_RIM] = lerp565(o->pal[FP_RIM], COL_WHITE, t);
     o->pal[FP_HI] = lerp565(o->pal[FP_HI], COL_WHITE, t);
-    o->pal[FP_GLOW] = lerp565(o->pal[FP_GLOW], kd.body0, t);
+    o->pal[FP_GLOW] = lerp565(o->pal[FP_GLOW], COL_WHITE, t);
+    o->pal[FP_GLOW_OUT] = lerp565(o->pal[FP_GLOW_OUT], COL_WHITE, t);
   } else if (f->happy <= HAPPY_LO) {
     const int k = 150 + (int)(f->happy * 70.0f / HAPPY_LO);
     for (int k2 = 0; k2 < SPINE_N; k2++) o->pal[FP_DISC + k2] = dim565(o->pal[FP_DISC + k2], k);
@@ -1920,6 +1926,7 @@ static void build_fish(Snapshot *s, Fish *f) {
     o->pal[FP_RIM] = dim565(o->pal[FP_RIM], k);
     o->pal[FP_HI] = dim565(o->pal[FP_HI], k);
     o->pal[FP_GLOW] = dim565(o->pal[FP_GLOW], k);
+    o->pal[FP_GLOW_OUT] = dim565(o->pal[FP_GLOW_OUT], k);
   }
   if (f->state == FSTATE_SLEEP) {  // 休憩：整条鱼发色略暗
     for (int k = 0; k < SPINE_N; k++) o->pal[FP_DISC + k] = dim565(o->pal[FP_DISC + k], REST_DIM);
@@ -1927,6 +1934,7 @@ static void build_fish(Snapshot *s, Fish *f) {
     o->pal[FP_RIM] = dim565(o->pal[FP_RIM], REST_DIM);
     o->pal[FP_HI] = dim565(o->pal[FP_HI], REST_DIM);
     o->pal[FP_GLOW] = dim565(o->pal[FP_GLOW], REST_DIM);
+    o->pal[FP_GLOW_OUT] = dim565(o->pal[FP_GLOW_OUT], REST_DIM);
   }
   if (f->flash > 0) {
     const int t = (int)(fminf(1.0f, f->flash) * 150.0f);
@@ -1950,7 +1958,8 @@ static void build_fish(Snapshot *s, Fish *f) {
     o->pal[FP_RIM] = gc;
     o->pal[FP_HI] = gc;
     for (int k = 0; k < 3; k++) o->pal[FP_FIN + k] = rgb565(34, 96, 118);
-    o->pal[FP_GLOW] = rgb565(20, 72, 84);
+    o->pal[FP_GLOW] = rgb565(120, 230, 255);
+    o->pal[FP_GLOW_OUT] = rgb565(48, 120, 160);
     o->pal[FP_EYE] = rgb565(190, 255, 255);
     o->pal[FP_PUPIL] = rgb565(40, 120, 160);
   }

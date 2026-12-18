@@ -27,7 +27,8 @@
 // 再大 LCD 的 bounce buffer 就分不到内部 RAM 了，实测 6144 会让显示初始化失败）。
 #define FISH_POOL_WORDS 5632
 // 行头字：xg(0..8) | wl(9..12) | xs(13..21) | wr(22..25) | n_runs(26..29)
-// 光晕左右两段（加亮，坐标已裁到屏内），wl/wr 为 0 表示没有；n_runs 是不透明色块数。
+// 光晕分两级：内层亮光紧贴鱼身左右各至多 2px，xg/xs 是内层起点（已裁到屏内），wl/wr 是内层宽度；
+// 外层淡光紧接在内层外面，宽度在 FishSnap.glow 里（0 = 没光晕）。n_runs 是不透明色块数。
 #define FROW_XG_S 0
 #define FROW_XG_W 9
 #define FROW_WL_S 9
@@ -78,6 +79,7 @@ enum {
   FP_RIM = SPINE_N,
   FP_HI,
   FP_GLOW,
+  FP_GLOW_OUT,
   FP_EYE,
   FP_PUPIL,
   FP_FIN,
@@ -132,7 +134,7 @@ enum {
 struct FishSnap {
   int16_t sx[SPINE_N], sy[SPINE_N];  // 脊线点（头→尾），屏幕坐标
   uint8_t sr[SPINE_N];               // 各点半径
-  uint8_t rim, glow, nfin, ghost;
+  uint8_t rim, glow, nfin, ghost;    // glow = 外层淡光宽度（内层固定至多 2px），0 = 无光晕
   int16_t y0, y1;                    // 包围盒
   int16_t fin[3][3][2];              // 3 个鳍，每个三角形 3 个顶点
   int32_t fin_dx[3][3];              // 每条边的 dx/dy（16.16）
@@ -150,8 +152,8 @@ struct FishSnap {
 // 水草每行在主循环里裁好屏内坐标，拼成一个 32 位字，ISR 一次读出来直接填：
 //   bx0(0..8) | bw(9..14) | hx0_rel(15..18) | hw(19..24) | lw(25..26) | rw(27..28)
 //   | rl(29) | rr(30)
-// bw = 0 这行没有；hw = 0 没高光，hx0_rel 是高光起点相对 bx0 的偏移；lw/rw 是左右光晕宽度；
-// rl/rr = 原始左右端点在屏内、要描边（被屏幕边缘裁掉的那端不描边）。
+// bw = 0 这行没有；hw = 0 没高光，hx0_rel 是高光起点相对 bx0 的偏移；lw/rw 是紧贴水草两侧的内层亮光宽度（0..2）；
+// glow 是外层淡光宽度；rl/rr = 原始左右端点在屏内、要描边（被屏幕边缘裁掉的那端不描边）。
 // 实测上限：普通水草 bw 17 / hw 5 / rel 9，石头 bw 59 / hw 51 / rel 7，都装得下。
 #define PROW_BX0_S 0
 #define PROW_BX0_W 9
@@ -198,9 +200,9 @@ static inline uint32_t pack_prow(int bx0, int bw, int hx0, int hw, int lw, int r
 
 struct PlantSnap {
   uint32_t row[PLANT_ROWS];
-  uint16_t crim, cbody, chi, cglow;
+  uint16_t crim, cbody, chi, cglow, cglow_out;
   int16_t y0, y1;
-  uint8_t glow, rows;
+  uint8_t glow, rows;  // glow = 外层淡光宽度（内层至多 2px），0 = 无光晕
 };
 
 struct BubbleSnap {
