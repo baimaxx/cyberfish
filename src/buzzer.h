@@ -32,5 +32,10 @@ enum {
   SFX_WATER,
   SFX_LEVEL,
   SFX_ODE,  // 欢乐颂开头，孵化新鱼时放
+  SFX_TWINKLE,   // 吃食旋律彩蛋：小星星
+  SFX_TIGER,     // 吃食旋律彩蛋：两只老虎
+  SFX_ARP_UP,    // 吃食旋律彩蛋：五声上行
+  SFX_ARP_DOWN,  // 吃食旋律彩蛋：五声下行
+  SFX_ENSEMBLE,  // 五条鱼音高凑齐一组：五声合奏
   SFX_COUNT
 };

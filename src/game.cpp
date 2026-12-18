@@ -12,6 +12,7 @@
 #include <esp_system.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <xtensa/core-macros.h>
 
@@ -304,6 +305,11 @@ static const float ALERT_CHECK_SECS = 1.0f;
 static const float ALERT_WATER_LEVEL = 30.0f;
 static const float ALERT_HUNGRY_LEVEL = 25.0f;
 enum AlertState : uint8_t { ALERT_OK = 0, ALERT_HUNGRY, ALERT_WATER, ALERT_GHOST };
+// 旋律彩蛋 / 五声合奏
+static const int MELODY_COIN = 25;            // 首次发现一条旋律奖励
+static const int ENSEMBLE_COIN = 100;         // 五条鱼音高凑齐一组奖励
+static const float MELODY_HOLD_SECS = 1.6f;   // 彩蛋曲播放期间不让吃食单音打断
+static const float MELODY_GAP_SECS = 10.0f;   // 两音间隔太久不算同一段音序
 // 各品种的条纹位置（脊盘下标 0..9）
 static const uint16_t FISH_BAND_MASK[FISH_KIND_N] = {
     0x124,  // 小丑鱼：2、5、8 三道白环
@@ -390,6 +396,7 @@ static uint32_t s_fish_band_missing = 0;  // 有鱼的绘制格没进某个 16 �
 static uint32_t s_happy_coin = 0;         // 诊断：高心情吐出的金币累计
 static uint32_t s_side_flip = 0;          // 诊断：背侧朝向按老规则这一帧翻了的次数
 static uint32_t s_hud_straddle = 0;       // 诊断：跨在 HUD 缓存边界上的图元数
+static uint32_t s_melody_mask = 0;        // 已发现旋律位图：bit0..3 旋律，bit31 五声合奏
 static uint32_t s_fish_in_hud = 0;        // 鱼身伸进了 ISR 直接拷 HUD 缓存的那几行
 static int s_stage = 0;
 
@@ -507,7 +514,7 @@ struct FishSave {
   uint8_t alive, ghost, kind, pad;
 };
 #define SAVE_MAGIC 0x43594653u
-#define SAVE_VER 2
+#define SAVE_VER 3
 struct SaveHdr {
   uint32_t magic;
   uint16_t ver;
@@ -519,12 +526,20 @@ struct SaveData {
   int32_t coins, light;  // light 打包了灯光/亮度/静音，见 ui_pack()
   float water, tod;
   FishSave f[MAX_FISH];
+  uint32_t melody_mask;  // 已发现旋律位图
+};
+// 旧 v2 记录没有旋律位图：前缀布局一致，读出时把新字段补 0。
+struct SaveDataV2 {
+  int32_t coins, light;
+  float water, tod;
+  FishSave f[MAX_FISH];
 };
 struct SaveRec {
   SaveHdr hdr;
   SaveData d;
 };
 static_assert(sizeof(FishSave) == 28, "FishSave 布局变了，老存档迁移会错位");
+static_assert(sizeof(SaveDataV2) + sizeof(SaveHdr) == 368, "v2 存档布局变了，老存档兼容会错位");
 static_assert(sizeof(SaveRec) <= 512, "记录必须放进 512 字节槽位");
 
 // 存档写在裸 flash 上（未占用的 spiffs 分区开头 64KB：16 个 4KB 扇区 × 每扇区 8 个 512B 槽位）。
@@ -605,6 +620,7 @@ static bool sv_write_record(const char *why) {
     r->d.f[i].kind = f->kind;
     r->d.f[i].pad = fish_scale_pad(f->scale);
   }
+  r->d.melody_mask = s_melody_mask;
   r->hdr.crc = sv_crc32(&r->d, sizeof(r->d));
   // flash 写期间 cache 挂起，数据源得在内部 RAM：抄到栈上再写
   uint8_t tmp[sizeof(SaveRec)];
@@ -656,17 +672,29 @@ static bool load_game() {
   static SaveV1 best_v1;
   bool found_v1 = false;
   uint32_t best_v1_slot = 0;
-  const uint32_t v2_tag = ((uint32_t)sizeof(SaveRec) << 16) | SAVE_VER;
   for (uint32_t i = 0; i < SV_SLOTS; i++) {
     if (esp_flash_read(esp_flash_default_chip, buf, SV_ADDR + i * SV_SLOT, sizeof(buf)) != ESP_OK) continue;
     uint32_t word0, word4;
     memcpy(&word0, buf, 4);
     memcpy(&word4, buf + 4, 4);
     if (word0 != SAVE_MAGIC) continue;
-    if (word4 == v2_tag) {  // v2：CRC 不对说明上次写一半断电，丢掉
+    uint16_t ver, bytes;
+    memcpy(&ver, buf + 4, 2);
+    memcpy(&bytes, buf + 6, 2);
+    if (ver == SAVE_VER && bytes == sizeof(SaveRec)) {  // 当前 v3：CRC 不对说明上次写一半断电，丢掉
       SaveRec r;
       memcpy(&r, buf, sizeof(r));
       if (r.hdr.bytes != sizeof(SaveRec) || sv_crc32(&r.d, sizeof(r.d)) != r.hdr.crc) continue;
+      if (!found || r.hdr.seq > best.hdr.seq) {
+        best = r;
+        best_slot = i;
+        found = true;
+      }
+    } else if (ver == 2 && bytes == sizeof(SaveHdr) + sizeof(SaveDataV2)) {  // 旧 v2：没有旋律位图
+      SaveRec r;
+      memset(&r, 0, sizeof(r));
+      memcpy(&r, buf, sizeof(SaveHdr) + sizeof(SaveDataV2));
+      if (sv_crc32(&r.d, sizeof(SaveDataV2)) != r.hdr.crc) continue;
       if (!found || r.hdr.seq > best.hdr.seq) {
         best = r;
         best_slot = i;
@@ -683,6 +711,7 @@ static bool load_game() {
     }
   }
   SaveData d;
+  d.melody_mask = 0;
   uint32_t src_slot = 0, src_seq = 0;
   const char *src = "";
   bool migrated = false;
@@ -732,6 +761,7 @@ static bool load_game() {
   }
   s_water = clampf(d.water, 0, 100);
   s_tod = d.tod - (int)d.tod;
+  s_melody_mask = d.melody_mask;
   int n_alive = 0;
   for (int i = 0; i < MAX_FISH; i++)
     if (d.f[i].alive) n_alive++;
@@ -1097,12 +1127,127 @@ void game_debug_set_happy(int which, float happy) {
 // 五声音阶（C D E G A）十个音，从低到高。最高 880Hz：再高半周期就短到 I2C 翻转的延迟
 // 吃不消，听起来会发刺。
 static const uint16_t PENTA[10] = {262, 294, 330, 392, 440, 523, 587, 659, 784, 880};
-// 每条鱼有自己的音：体型越小越高。喂食、点它都唱这个音，喂得巧就是一串旋律。
-static int fish_note(const Fish *f) {
+// 每条鱼有自己的音：体型越小越高（返回五声音阶下标 0..9 和频率）。喂食、点它都唱这个音。
+static int fish_note_idx(const Fish *f) {
   int idx = 9 - (int)((f->len - 9.0f) * 9.0f / (FISH_LEN_MAX - 9.0f));
   if (idx < 0) idx = 0;
   if (idx > 9) idx = 9;
-  return PENTA[idx];
+  return idx;
+}
+static int fish_note(const Fish *f) { return PENTA[fish_note_idx(f)]; }
+
+// ---------------- 旋律彩蛋 / 五声合奏 ----------------
+// 吃食时按鱼的音高记一串音；连续 N 个音的音程（相对首音的五声级数）匹配短句就放 RTTTL 彩蛋。
+// 用相对音程而不是绝对音高，鱼群大小不同也能在同一首旋律上对齐。
+#define MELODY_HIST 8
+struct MelodyDef {
+  const char *name;
+  uint8_t n;
+  uint8_t sfx;
+  int8_t rel[MELODY_HIST];
+};
+static const MelodyDef MELODIES[] = {
+    {"小星星", 7, SFX_TWINKLE, {0, 0, 3, 3, 4, 4, 3}},
+    {"两只老虎", 4, SFX_TIGER, {0, 1, 2, 0}},
+    {"五声上行", 5, SFX_ARP_UP, {0, 2, 3, 4, 5}},
+    {"五声下行", 5, SFX_ARP_DOWN, {0, -1, -2, -3, -5}},
+};
+#define MELODY_N ((int)(sizeof(MELODIES) / sizeof(MELODIES[0])))
+#define MELODY_ENSEMBLE_BIT 31u
+
+static uint8_t s_mel_hist[MELODY_HIST];
+static uint8_t s_mel_hn = 0;
+static float s_mel_last_t = -100.0f;
+static float s_tune_until = 0;  // 彩蛋曲播放期间压住吃食单音
+
+static const uint16_t CONFETTI_COL[] = {COL_GOLD, COL_HEART, rgb565(120, 255, 220), rgb565(255, 170, 80),
+                                        rgb565(160, 140, 255), rgb565(120, 220, 255)};
+static void confetti_burst(float cx, float cy, int n) {
+  const int nc = (int)(sizeof(CONFETTI_COL) / sizeof(CONFETTI_COL[0]));
+  for (int i = 0; i < n; i++) {
+    spark_add(clampf(cx + rnd(-90.0f, 90.0f), 16.0f, SCR_W - 16.0f),
+              clampf(cy + rnd(-30.0f, 40.0f), 70.0f, 470.0f), 0, (esp_random() & 1) ? 3 : 2,
+              CONFETTI_COL[esp_random() % nc], rnd(0.8f, 1.5f), rnd(18.0f, 42.0f));
+  }
+}
+
+static void melody_trigger(int idx) {
+  const MelodyDef &m = MELODIES[idx];
+  const uint32_t bit = 1u << idx;
+  const bool first = !(s_melody_mask & bit);
+  if (first) {
+    s_melody_mask |= bit;
+    s_coins += MELODY_COIN;
+    game_save_request();
+  }
+  buzzer_sfx(m.sfx);
+  s_tune_until = s_time + MELODY_HOLD_SECS;
+  char msg[48];
+  snprintf(msg, sizeof(msg), first ? "发现旋律 %s" : "%s 再来一遍", m.name);
+  say(msg, 3.0f);
+  confetti_burst(240.0f, 190.0f, 12);
+  s_mel_hn = 0;
+  Serial.printf("[melody] %s first=%d coins=%d mask=%lu\n", m.name, (int)first, s_coins,
+                (unsigned long)s_melody_mask);
+}
+
+// 返回 true 表示这次吃食音触发了旋律彩蛋（调用方就别再弹吃食单音了）
+static bool melody_on_note(int note) {
+  if (s_time < s_tune_until) return false;  // 彩蛋曲还在放，不叠加触发也不记音
+  if (s_mel_hn == 0 || s_time - s_mel_last_t > MELODY_GAP_SECS) s_mel_hn = 0;
+  s_mel_last_t = s_time;
+  if (s_mel_hn == MELODY_HIST) {
+    for (int i = 1; i < MELODY_HIST; i++) s_mel_hist[i - 1] = s_mel_hist[i];
+    s_mel_hn--;
+  }
+  s_mel_hist[s_mel_hn++] = (uint8_t)note;
+  for (int m = 0; m < MELODY_N; m++) {
+    const MelodyDef &md = MELODIES[m];
+    if (s_mel_hn < md.n) continue;
+    const uint8_t *w = &s_mel_hist[s_mel_hn - md.n];
+    const int base = w[0];
+    bool ok = true;
+    for (int i = 0; i < md.n; i++) {
+      const int want = base + md.rel[i];
+      if (want < 0 || want > 9 || w[i] != want) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      melody_trigger(m);
+      return true;
+    }
+  }
+  return false;
+}
+
+// 五条活鱼（非幽灵）音高各不相同且正好是连续五个五声级 → 五声合奏，首次触发给奖励并存档
+static void melody_check_ensemble() {
+  if (s_melody_mask & (1u << MELODY_ENSEMBLE_BIT)) return;
+  int alive = 0, distinct = 0, lo = 99, hi = -1;
+  uint16_t seen = 0;
+  for (int i = 0; i < MAX_FISH; i++) {
+    const Fish *f = &s_fish[i];
+    if (!f->alive || f->ghost) continue;
+    alive++;
+    const int n = fish_note_idx(f);
+    if (!(seen & (1u << n))) {
+      seen |= (uint16_t)(1u << n);
+      distinct++;
+      if (n < lo) lo = n;
+      if (n > hi) hi = n;
+    }
+  }
+  if (alive != MAX_ALIVE || distinct != MAX_ALIVE || hi - lo != MAX_ALIVE - 1) return;
+  s_melody_mask |= (1u << MELODY_ENSEMBLE_BIT);
+  s_coins += ENSEMBLE_COIN;
+  s_tune_until = s_time + MELODY_HOLD_SECS;
+  buzzer_sfx(SFX_ENSEMBLE);
+  say("恭喜 五声合奏", 3.5f);
+  confetti_burst(240.0f, 190.0f, 18);
+  game_save_request();
+  Serial.printf("[melody] 五声合奏 first=1 coins=%d mask=%lu\n", s_coins, (unsigned long)s_melody_mask);
 }
 
 static void eat(int i, int k) {
@@ -1128,7 +1273,8 @@ static void eat(int i, int k) {
     f->len = fish_len(g, f->scale);
     f->flash = 1.0f;
     s_coins += FOOD_COIN;
-    buzzer_note(fish_note(f), EAT_NOTE_MS);
+    const bool tune = melody_on_note(fish_note_idx(f));
+    if (!tune && s_time >= s_tune_until) buzzer_note(fish_note(f), EAT_NOTE_MS);
   }
   for (int s = 0; s < 3; s++)
     spark_add(fx + rnd(-8, 8), fy + rnd(-8, 8), 0, 2, COL_SPARK, 0.35f, -20.0f);
@@ -1350,6 +1496,35 @@ int game_food_count() {
 }
 uint32_t game_happy_coin() { return s_happy_coin; }
 uint32_t game_alert_count() { return s_alert_cnt; }
+int game_melody_count() {
+  int n = 0;
+  for (int i = 0; i < MELODY_N; i++)
+    if (s_melody_mask & (1u << i)) n++;
+  return n;
+}
+int game_ensemble_found() { return (s_melody_mask & (1u << MELODY_ENSEMBLE_BIT)) ? 1 : 0; }
+void game_debug_melody_seq(const char *buf) {
+  if (buf[0] == 'c' || buf[0] == 'C') {
+    s_melody_mask = 0;
+    s_mel_hn = 0;
+    game_save_request();
+    Serial.println("[melody] cleared");
+    return;
+  }
+  s_mel_hn = 0;
+  s_tune_until = 0;
+  s_mel_last_t = s_time;
+  const char *p = buf;
+  while (*p) {
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p) break;
+    char *e = nullptr;
+    const long v = strtol(p, &e, 10);
+    if (e == p) break;
+    p = e;
+    if (v >= 0 && v <= 9) melody_on_note((int)v);
+  }
+}
 
 // ---------------- 仿真 ----------------
 static void update_fish(float dt, float night) {
@@ -1691,6 +1866,7 @@ static void update_stats(float dt) {
   if (s_alert_t <= 0) {
     s_alert_t = ALERT_CHECK_SECS;
     update_alerts();
+    melody_check_ensemble();
   }
 
   s_save_t += dt;

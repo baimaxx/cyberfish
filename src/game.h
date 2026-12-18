@@ -33,6 +33,9 @@ int game_coins();
 int game_food_count();              // 诊断：当前场上的鱼食颗数
 uint32_t game_happy_coin();         // 诊断：高心情吐出的金币累计
 uint32_t game_alert_count();        // 诊断：警报（状态切换）累计响过几次
+int game_melody_count();            // 诊断：已发现旋律条数
+int game_ensemble_found();          // 诊断：五声合奏是否已触发过
+void game_debug_melody_seq(const char *buf);  // 串口调试用：模拟吃食音序（"0 1 2 0"）或 "c" 清空已发现
 uint32_t game_hud_sig();  // HUD 内容变了就换一个值，主循环据此重画 HUD 条带
 uint32_t game_fish_band_missing();  // 诊断：有鱼的绘制格没进某个 16 行块的分桶表
 void game_fish_states();           // 调试：打印每条鱼的品种/体长/幽灵态/饥饿度

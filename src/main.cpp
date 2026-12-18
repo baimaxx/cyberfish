@@ -700,6 +700,11 @@ void loop() {
         buzzer_note(PENTA[idx], 200);
         Serial.printf("[note] %d -> %dHz\n", idx, PENTA[idx]);
       }
+    } else if (ch == 'O') {  // 调试：模拟吃食音序，格式 "O0 1 2 0\n"；"Oc\n" 清空已发现旋律
+      char buf[64];
+      const size_t n = Serial.readBytesUntil('\n', buf, sizeof(buf) - 1);
+      buf[n] = 0;
+      game_debug_melody_seq(buf);
     } else if (ch == 'X') {  // 调试：设品种，格式 "X2 6\n"
       char buf[32];
       const size_t n = Serial.readBytesUntil('\n', buf, sizeof(buf) - 1);
@@ -787,6 +792,8 @@ void loop() {
     lb.u("coins", (unsigned long)game_coins());
     lb.u("happy_coin", (unsigned long)game_happy_coin());
     lb.u("alert_cnt", (unsigned long)game_alert_count());
+    lb.u("melody", (unsigned long)game_melody_count());
+    lb.u("ensemble", (unsigned long)game_ensemble_found());
     lb.u("heap", (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     lb.u("ovf", (unsigned long)render_bin_overflow());
     lb.u("fpool", (unsigned long)render_fpool_peak());

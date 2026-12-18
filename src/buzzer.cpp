@@ -44,11 +44,24 @@ static const char R_LIFE[] =
     "life:d=8,o=4,b=450:e.5,32p.,g.5,32p.,e.6,32p.,c.6,32p.,d.6,32p.,g.6,32p.";
 // 超级玛丽金币：B5 → E6，约 0.36 秒
 static const char R_COIN[] = "coin:d=8,o=5,b=250:b,4e6";
+// 吃食彩蛋旋律：五声音阶 C D E G A 拼的短句，约 0.6~1.1 秒
+// 小星星：C C G G A A G
+static const char R_TWINKLE[] = "twinkle:d=8,o=4,b=260:c,c,g,g,a,a,g,2p";
+// 两只老虎：C D E C
+static const char R_TIGER[] = "tiger:d=8,o=4,b=260:c,d,e,c,4p";
+// 五声上行：C E G A C5
+static const char R_ARP_UP[] = "arpu:d=8,o=4,b=300:c,e,g,a,c5,4p";
+// 五声下行：C5 A G E C
+static const char R_ARP_DOWN[] = "arpd:d=8,o=4,b=300:c5,a,g,e,c,4p";
+// 五声合奏：C E G A C5 E5 G5 A5 琶音
+static const char R_ENSEMBLE[] = "ens:d=8,o=4,b=280:c,e,g,a,c5,e5,g5,4a5,4p";
 
 static const Sfx SFX[SFX_COUNT] = {
-    {S_ALERT, 10, nullptr}, {S_BTN, 4, nullptr},    {S_SHAKE, 8, nullptr},
-    {nullptr, 0, R_DIE},    {nullptr, 0, R_LIFE},   {S_BOOT, 10, nullptr},
-    {S_WATER, 10, nullptr}, {nullptr, 0, R_COIN},   {S_ODE, 30, nullptr},
+    {S_ALERT, 10, nullptr},       {S_BTN, 4, nullptr},        {S_SHAKE, 8, nullptr},
+    {nullptr, 0, R_DIE},          {nullptr, 0, R_LIFE},       {S_BOOT, 10, nullptr},
+    {S_WATER, 10, nullptr},       {nullptr, 0, R_COIN},       {S_ODE, 30, nullptr},
+    {nullptr, 0, R_TWINKLE},      {nullptr, 0, R_TIGER},      {nullptr, 0, R_ARP_UP},
+    {nullptr, 0, R_ARP_DOWN},     {nullptr, 0, R_ENSEMBLE},
 };
 
 static constexpr int MAX_TUNE = 64;
