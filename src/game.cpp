@@ -254,7 +254,11 @@ static const FishKind FISH_KINDS[] = {
      {0.90f, 0.95f, 0.40f, HOME_PLANT, 0.25f, 0.35f, 0.45f, 1.1f}},
 };
 #define FISH_KIND_N ((int)(sizeof(FISH_KINDS) / sizeof(FISH_KINDS[0])))
-// ---- 心情（happy）参数：高心情表演/吐金币/亮色/快长，低心情躲水草/少动 ----
+// ---- 数值平衡表：喂食 / 成长 / 饥饿 / 心情 / 金币 / 作息 ----
+// 饥饿与水质
+static const float HUNGER_DECAY = 0.008f;         // 吃饱到饿约 3.5 小时
+static const float WATER_DECAY = 0.003f;          // 满水到空约 9 小时
+// 心情
 static const float HAPPY_HI = 75.0f;              // 高心情阈值
 static const float HAPPY_LO = 30.0f;              // 低心情阈值
 static const float HAPPY_DECAY = 0.02f;           // 每秒自然回落
@@ -265,9 +269,22 @@ static const float HAPPY_COIN_WAIT_MIN = 16.0f;   // 高心情吐金币周期（
 static const float HAPPY_COIN_WAIT_MAX = 28.0f;
 static const float HAPPY_GROW_MUL = 1.25f;        // 高心情成长倍率
 static const float HAPPY_LO_SPEED = 0.55f;        // 低心情巡游速度倍率
-// ---- 作息 / 休憩 / 警报参数 ----
-static const float HUNGER_DECAY = 0.008f;         // 吃饱到饿约 3.5 小时
-static const float WATER_DECAY = 0.003f;          // 满水到空约 9 小时
+// 喂食：短按 1 颗；按住原地每 0.25 秒 1 颗；滑动每 24px 落 1 颗
+static const float FEED_HOLD_SECS = 0.25f;
+static const float FEED_STEP_PX = 24.0f;
+static const float FOOD_HUNGER = 30.0f;           // 每颗鱼食：饥饿 +
+static const float FOOD_HAPPY = 12.0f;            // 每颗鱼食：心情 +
+static const float FOOD_GROWTH = 0.10f;           // 每颗鱼食：成长 +（原 3 颗/点按 ×0.05=0.15）
+static const int FOOD_COIN = 1;                   // 每颗鱼食：金币 +
+// 金币：每 12 秒每条健康鱼 +1；高心情另按 HAPPY_COIN_WAIT 吐金币
+static const float COIN_TICK_SECS = 12.0f;
+static const float COIN_HUNGER_MIN = 35.0f;
+static const float COIN_WATER_MIN = 35.0f;
+// 音符时长（毫秒）
+static const int WATER_NOTE_MS = 140;
+static const int EAT_NOTE_MS = 110;
+static const int FISH_NOTE_MS = 220;              // 点鱼音符更清晰
+// 休憩 / 警报
 static const float REST_IDLE_SECS = 180.0f;       // 无人打扰这么久后进入休憩（深睡）
 static const float REST_HUNGER_MUL = 0.15f;       // 休憩时饥饿衰减倍率
 static const float REST_HOLD_SECS = 86400.0f;     // 休憩保持到被触摸/喂食唤醒
@@ -345,6 +362,10 @@ static bool s_hud = false;
 static bool s_finger = false;
 static int s_finger_x = 0, s_finger_y = 0;
 static float s_finger_t = 0;
+static bool s_feed_gesture = false;  // 本次触摸从水面开始，才允许按住/滑动撒食
+static float s_feed_x = 0, s_feed_y = 0;
+static float s_feed_next_t = 0;      // 按住原地时下一颗的 s_time
+static int s_note_seg = -1;          // 滑奏当前所在 x 音段（0..9）
 static float s_coin_t = 0, s_alert_t = 1.0f, s_save_t = 0;
 static float s_idle_t = 0;       // 距上次触摸/晃动的秒数，用于进入休憩态
 static uint8_t s_alert_state = ALERT_OK;
@@ -1047,9 +1068,9 @@ static void eat(int i, int k) {
     say("复活", 2.5f);
     buzzer_sfx(SFX_REVIVE);
   } else {
-    f->hunger = fminf(100.0f, f->hunger + 22.0f);
-    f->happy = fminf(100.0f, f->happy + 8.0f);
-    const float gain = 0.05f * (f->happy >= HAPPY_HI ? HAPPY_GROW_MUL : 1.0f);
+    f->hunger = fminf(100.0f, f->hunger + FOOD_HUNGER);
+    f->happy = fminf(100.0f, f->happy + FOOD_HAPPY);
+    const float gain = FOOD_GROWTH * (f->happy >= HAPPY_HI ? HAPPY_GROW_MUL : 1.0f);
     const float g = fminf(fish_growth_max(f->scale), f->growth + gain);
     if ((int)(g * 5) != (int)(f->growth * 5)) {
       say("成长", 2.0f);
@@ -1058,8 +1079,8 @@ static void eat(int i, int k) {
     f->growth = g;
     f->len = fish_len(g, f->scale);
     f->flash = 1.0f;
-    s_coins++;
-    buzzer_note(fish_note(f), 110);
+    s_coins += FOOD_COIN;
+    buzzer_note(fish_note(f), EAT_NOTE_MS);
   }
   for (int s = 0; s < 3; s++)
     spark_add(fx + rnd(-8, 8), fy + rnd(-8, 8), 0, 2, COL_SPARK, 0.35f, -20.0f);
@@ -1114,6 +1135,11 @@ static void wake_fish() {
   for (int i = 0; i < MAX_FISH; i++) s_fish[i].rest_t = 0;
 }
 
+// 撒一颗鱼食（短按 1 颗；按住/滑动每次再落 1 颗）
+static void feed_drop(int x, int y) {
+  food_add((float)x + rnd(-3, 3), (float)y + rnd(-2, 2));
+}
+
 void game_touch_down(int x, int y) {
   // 外部输入（触摸芯片 / 串口调试）在这里统一夹到屏幕内，后面按坐标分区的下标才安全
   if (x < 0) x = 0;
@@ -1121,6 +1147,8 @@ void game_touch_down(int x, int y) {
   if (y < 0) y = 0;
   if (y >= SCR_H) y = SCR_H - 1;
   wake_fish();
+  s_feed_gesture = false;
+  s_note_seg = -1;
   if (y >= BOT_HUD_Y) {
     do_button(x / 120);
     return;
@@ -1145,6 +1173,7 @@ void game_touch_down(int x, int y) {
   s_finger_t = 0;
   s_finger_x = x;
   s_finger_y = y;
+  s_note_seg = x * 10 / SCR_W;
   ripple_add(x, y);
 
   int hit = -1;
@@ -1177,16 +1206,20 @@ void game_touch_down(int x, int y) {
     } else {
       f->happy = fminf(100.0f, f->happy + 20.0f);
       f->flash = 1.0f;
-      buzzer_note(fish_note(f), 140);
+      buzzer_note(fish_note(f), FISH_NOTE_MS);
       game_save_request();
     }
     spark_add(f->x - 4, f->y - 14, 1, 2, COL_HEART, 1.3f, -28.0f);
     return;
   }
 
-  // 点水面：按横向位置弹一个音，左低右高。撒鱼食照旧。
-  buzzer_note(PENTA[x * 10 / SCR_W], 110);
-  for (int k = 0; k < 3; k++) food_add(x + rnd(-10, 10), y + rnd(-6, 6));
+  // 点水面：短按撒 1 颗并按 x 弹音；按住/滑动在 move 里继续连线撒食和滑奏
+  s_feed_gesture = true;
+  buzzer_note(PENTA[s_note_seg], WATER_NOTE_MS);
+  feed_drop(x, y);
+  s_feed_x = (float)x;
+  s_feed_y = (float)y;
+  s_feed_next_t = s_time + FEED_HOLD_SECS;
   for (int i = 0; i < MAX_FISH; i++) {
     if (!s_fish[i].alive) continue;
     const float dx = s_fish[i].x - x, dy = s_fish[i].y - y;
@@ -1206,11 +1239,30 @@ void game_touch_move(int x, int y) {
   }
   if (y >= BOT_HUD_Y || y < TOP_HUD_H || !s_live) {
     s_finger = false;
+    s_feed_gesture = false;
     return;
   }
   s_finger = true;
   s_finger_x = x;
   s_finger_y = y;
+  // 手指横滑过 x 分段：弹出下一个五声音阶音 + 水纹/气泡
+  const int seg = x * 10 / SCR_W;
+  if (seg != s_note_seg) {
+    s_note_seg = seg;
+    buzzer_note(PENTA[seg], WATER_NOTE_MS);
+    ripple_add(x, y);
+    for (int k = 0; k < 2; k++) bubble_add(x + rnd(-6, 6), y + rnd(-4, 8), 1 + (esp_random() & 1));
+  }
+  // 按住/滑动连线撒食：滑动按 24px 间距，按住原地按 0.25s 间隔
+  if (s_feed_gesture) {
+    const float dx = (float)x - s_feed_x, dy = (float)y - s_feed_y;
+    if (dx * dx + dy * dy >= FEED_STEP_PX * FEED_STEP_PX || s_time >= s_feed_next_t) {
+      feed_drop(x, y);
+      s_feed_x = (float)x;
+      s_feed_y = (float)y;
+      s_feed_next_t = s_time + FEED_HOLD_SECS;
+    }
+  }
   if ((esp_random() & 7) == 0) bubble_add(x + rnd(-6, 6), y + rnd(-4, 8), 1 + (esp_random() & 1));
 }
 
@@ -1220,6 +1272,8 @@ void game_touch_up() {
     save_ui();
   }
   s_finger = false;
+  s_feed_gesture = false;
+  s_note_seg = -1;
 }
 
 void game_shake(float strength) {
@@ -1240,6 +1294,12 @@ void game_shake(float strength) {
 
 int game_fish_alive() { return alive_count(); }
 int game_coins() { return s_coins; }
+int game_food_count() {
+  int n = 0;
+  for (int i = 0; i < MAX_FOOD; i++)
+    if (s_food[i].alive) n++;
+  return n;
+}
 uint32_t game_happy_coin() { return s_happy_coin; }
 uint32_t game_alert_count() { return s_alert_cnt; }
 
@@ -1511,11 +1571,11 @@ static void update_stats(float dt) {
   s_murk = m * m;
 
   s_coin_t += dt;
-  if (s_coin_t > 12.0f) {
+  if (s_coin_t > COIN_TICK_SECS) {
     s_coin_t = 0;
     for (int i = 0; i < MAX_FISH; i++) {
       const Fish *f = &s_fish[i];
-      if (f->alive && !f->ghost && f->hunger > 35 && s_water > 35) s_coins++;
+      if (f->alive && !f->ghost && f->hunger > COIN_HUNGER_MIN && s_water > COIN_WATER_MIN) s_coins++;
     }
   }
 

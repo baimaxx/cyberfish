@@ -29,6 +29,7 @@ void game_shake(float strength);
 
 int game_fish_alive();
 int game_coins();
+int game_food_count();              // 诊断：当前场上的鱼食颗数
 uint32_t game_happy_coin();         // 诊断：高心情吐出的金币累计
 uint32_t game_alert_count();        // 诊断：警报（状态切换）累计响过几次
 uint32_t game_hud_sig();  // HUD 内容变了就换一个值，主循环据此重画 HUD 条带

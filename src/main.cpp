@@ -722,6 +722,20 @@ void loop() {
       } else if (sscanf(buf, "%f", &happy) == 1 && happy >= 0) {
         game_debug_set_happy(-1, happy);
       }
+    } else if (ch == 'U') {  // 调试：模拟从 (x1,y1) 滑到 (x2,y2)，格式 "U100 300 380 300\n"
+      char buf[48];
+      const size_t n = Serial.readBytesUntil('\n', buf, sizeof(buf) - 1);
+      buf[n] = 0;
+      int x1, y1, x2, y2;
+      if (sscanf(buf, "%d %d %d %d", &x1, &y1, &x2, &y2) == 4) {
+        game_touch_down(x1, y1);
+        const int steps = 24;
+        for (int k = 1; k <= steps; k++) {
+          game_touch_move(x1 + (x2 - x1) * k / steps, y1 + (y2 - y1) * k / steps);
+          delay(4);
+        }
+        game_touch_up();
+      }
     }
   }
 
@@ -763,6 +777,7 @@ void loop() {
     lb.u("miss", (unsigned long)(mi - last_miss));
     lb.u("bad", (unsigned long)(bf - last_bad));
     lb.u("fish", (unsigned long)game_fish_alive());
+    lb.u("food", (unsigned long)game_food_count());
     lb.u("coins", (unsigned long)game_coins());
     lb.u("happy_coin", (unsigned long)game_happy_coin());
     lb.u("alert_cnt", (unsigned long)game_alert_count());
