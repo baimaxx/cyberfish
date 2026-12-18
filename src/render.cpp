@@ -604,6 +604,38 @@ static inline __attribute__((always_inline)) void IRAM_ATTR copy_pix_run(uint16_
   }
 }
 
+// 常规行里光晕 = 外层淡光(gw px) + 内层亮光(2 px) 两段紧挨着，左右各一段连续像素。
+// 按起点奇偶和 gw（3/4/5）直接整字 OR 上去，省掉逐段找边界、循环和重复调用。
+static void __attribute__((noinline)) IRAM_ATTR or_glow_fast(uint16_t *row, int xl, int xr, int gw,
+                                                              uint16_t co, uint16_t ci) {
+  const uint32_t co2 = (uint32_t)co | ((uint32_t)co << 16);
+  const uint32_t ci2 = (uint32_t)ci | ((uint32_t)ci << 16);
+  const uint32_t hco = (uint32_t)co << 16, hci = (uint32_t)ci << 16;
+  const uint32_t co_ci = (uint32_t)co | hci, ci_co = (uint32_t)ci | hco;
+  uint32_t *q = (uint32_t *)(row + (xl & ~1));
+  if (gw == 3) {
+    if (xl & 1) { q[0] |= hco; q[1] |= co2; q[2] |= ci2; }
+    else { q[0] |= co2; q[1] |= co_ci; q[2] |= ci; }
+  } else if (gw == 4) {
+    if (xl & 1) { q[0] |= hco; q[1] |= co2; q[2] |= co_ci; q[3] |= ci; }
+    else { q[0] |= co2; q[1] |= co2; q[2] |= ci2; }
+  } else {
+    if (xl & 1) { q[0] |= hco; q[1] |= co2; q[2] |= co2; q[3] |= ci2; }
+    else { q[0] |= co2; q[1] |= co2; q[2] |= co_ci; q[3] |= ci; }
+  }
+  q = (uint32_t *)(row + (xr & ~1));
+  if (gw == 3) {
+    if (xr & 1) { q[0] |= hci; q[1] |= ci_co; q[2] |= co2; }
+    else { q[0] |= ci2; q[1] |= co2; q[2] |= co; }
+  } else if (gw == 4) {
+    if (xr & 1) { q[0] |= hci; q[1] |= ci_co; q[2] |= co2; q[3] |= co; }
+    else { q[0] |= ci2; q[1] |= co2; q[2] |= co2; }
+  } else {
+    if (xr & 1) { q[0] |= hci; q[1] |= ci_co; q[2] |= co2; q[3] |= co2; }
+    else { q[0] |= ci2; q[1] |= co2; q[2] |= co2; q[3] |= co; }
+  }
+}
+
 // ---------------- 各类图元的某一行 ----------------
 static void __attribute__((noinline)) IRAM_ATTR fish_row(uint16_t *row, int y, const FishSnap *f,
                                                          const uint32_t *pool, bool skip_glow) {
@@ -619,20 +651,24 @@ static void __attribute__((noinline)) IRAM_ATTR fish_row(uint16_t *row, int y, c
   if (wl | wr) {
     // 外层淡光画在内层外面，预算降级时先跳过；内层亮光始终画
     const int gw = f->glow;
-    if (gw) {
-      int oxl = xg - gw;
-      if (oxl < 0) oxl = 0;
-      const int wxl = xg - oxl;
-      const int oxr = xs + wr;
-      int exr = oxr + gw;
-      if (exr > SCR_W) exr = SCR_W;
-      const int wxr = exr - oxr;
-      if (wxl | wxr) {
-        if (skip_glow) s_deg[2]++;
-        else or_sides(row, oxl, wxl, oxr, wxr, f->pal[FP_GLOW_OUT]);
+    if (!skip_glow && gw && wl == 2 && wr == 2 && xg >= gw && xs + 2 + gw <= SCR_W) {
+      or_glow_fast(row, xg - gw, xs, gw, f->pal[FP_GLOW_OUT], f->pal[FP_GLOW]);
+    } else {
+      if (gw) {
+        int oxl = xg - gw;
+        if (oxl < 0) oxl = 0;
+        const int wxl = xg - oxl;
+        const int oxr = xs + wr;
+        int exr = oxr + gw;
+        if (exr > SCR_W) exr = SCR_W;
+        const int wxr = exr - oxr;
+        if (wxl | wxr) {
+          if (skip_glow) s_deg[2]++;
+          else or_sides(row, oxl, wxl, oxr, wxr, f->pal[FP_GLOW_OUT]);
+        }
       }
+      or_sides(row, xg, wl, xs, wr, f->pal[FP_GLOW]);
     }
-    or_sides(row, xg, wl, xs, wr, f->pal[FP_GLOW]);
   }
   for (int k = 0; k < nr; k++) {
     const uint32_t rh = *p++;
@@ -742,21 +778,25 @@ static void __attribute__((noinline)) IRAM_ATTR plant_row(uint16_t *row, int y, 
   const int rw = PROW_RW(v);
   if (lw | rw) {
     const int gw = p->glow;
-    if (gw) {  // 外层淡光紧接在内层外面，预算降级时先跳过；内层亮光始终画
-      const int l_in = bx0 - lw;
-      int oxl = l_in - gw;
-      if (oxl < 0) oxl = 0;
-      const int wxl = l_in - oxl;
-      const int oxr = bx0 + bw + rw;
-      int exr = oxr + gw;
-      if (exr > SCR_W) exr = SCR_W;
-      const int wxr = exr - oxr;
-      if (wxl | wxr) {
-        if (skip_glow) s_deg[2]++;
-        else or_sides(row, oxl, wxl, oxr, wxr, p->cglow_out);
+    if (!skip_glow && gw && lw == 2 && rw == 2 && bx0 >= gw + 2 && bx0 + bw + 2 + gw <= SCR_W) {
+      or_glow_fast(row, bx0 - 2 - gw, bx0 + bw, gw, p->cglow_out, p->cglow);
+    } else {
+      if (gw) {  // 外层淡光紧接在内层外面，预算降级时先跳过；内层亮光始终画
+        const int l_in = bx0 - lw;
+        int oxl = l_in - gw;
+        if (oxl < 0) oxl = 0;
+        const int wxl = l_in - oxl;
+        const int oxr = bx0 + bw + rw;
+        int exr = oxr + gw;
+        if (exr > SCR_W) exr = SCR_W;
+        const int wxr = exr - oxr;
+        if (wxl | wxr) {
+          if (skip_glow) s_deg[2]++;
+          else or_sides(row, oxl, wxl, oxr, wxr, p->cglow_out);
+        }
       }
+      or_sides(row, bx0 - lw, lw, bx0 + bw, rw, p->cglow);
     }
-    or_sides(row, bx0 - lw, lw, bx0 + bw, rw, p->cglow);
   }
   fill_pre(row, bx0, bw, p->cbody);
   // 描边只占两端各一个像素，直接盖，不用再铺一遍；被屏幕边缘裁掉的那端不描
@@ -1118,10 +1158,10 @@ void IRAM_ATTR render_rows(uint16_t *dst, int y0, int rows, uint32_t budget_cc) 
   const uint32_t t_all = rdcc();
   const Snapshot *s = s_cur;
   const uint32_t cpen = cp_ai_enter();
-  // 预算降级：把本回调 75% 的预算按行均摊，只看「画行」已花时间（建块耗时先扣掉），
-  // 剩下的 25% 留给建块和单行 overshoot。画行耗时超过当前进度允许值时，按超出量逐级
+  // 预算降级：把本回调 70% 的预算按行均摊，只看「画行」已花时间（建块耗时先扣掉），
+  // 剩下的 30% 留给建块和单行 overshoot。画行耗时超过当前进度允许值时，按超出量逐级
   // 跳装饰（P_SPARK → P_RIPPLE → 外层光晕 → P_PART/P_BUBBLE）。正常块远低于进度线。
-  const uint32_t deg_row_budget = budget_cc ? (budget_cc * 75u / 100u) / (uint32_t)rows : 0;
+  const uint32_t deg_row_budget = budget_cc ? (budget_cc * 70u / 100u) / (uint32_t)rows : 0;
   const uint32_t deg_step1 = budget_cc * 3u / 100u;
   const uint32_t deg_step2 = budget_cc * 4u / 100u;
   const uint32_t deg_step3 = budget_cc * 5u / 100u;
