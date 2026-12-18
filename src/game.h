@@ -22,6 +22,7 @@ void game_debug_roll_kind();               // 串口调试用：把活着的鱼�
 void game_debug_set_kind(int which, int kind);  // 串口调试用：把指定槽位的鱼设成指定品种
 void game_debug_set_len(int which, float len);  // 串口调试用：把指定槽位的鱼设成指定体长
 void game_debug_set_happy(int which, float happy);  // 串口调试用：把指定槽位的鱼设成指定心情
+void game_debug_set_hunger(int which, float hunger);  // 串口调试用：把指定槽位的鱼设成指定饥饿
 
 void game_touch_down(int x, int y);
 void game_touch_move(int x, int y);
@@ -35,7 +36,10 @@ uint32_t game_happy_coin();         // 诊断：高心情吐出的金币累计
 uint32_t game_alert_count();        // 诊断：警报（状态切换）累计响过几次
 int game_melody_count();            // 诊断：已发现旋律条数
 int game_ensemble_found();          // 诊断：五声合奏是否已触发过
+int game_codex_count();             // 诊断：图鉴已发现鱼种数
+int game_codex_all();               // 诊断：图鉴 8 种集齐彩蛋是否已触发
 void game_debug_melody_seq(const char *buf);  // 串口调试用：模拟吃食音序（"0 1 2 0"）或 "c" 清空已发现
+void game_debug_codex(const char *buf);  // 串口调试用：图鉴状态 / "c" 清空 / 数字强制孵化 / "b<k>" 指定购买
 uint32_t game_hud_sig();  // HUD 内容变了就换一个值，主循环据此重画 HUD 条带
 uint32_t game_fish_band_missing();  // 诊断：有鱼的绘制格没进某个 16 行块的分桶表
 void game_fish_states();           // 调试：打印每条鱼的品种/体长/幽灵态/饥饿度

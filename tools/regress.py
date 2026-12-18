@@ -25,7 +25,7 @@ REQUIRED_LB = [
     "fish", "heap", "ovf", "fpool", "fpool_cap", "hudrace", "hudempty", "hudms", "fishskip",
     "fishskip_pool", "fishband", "fishhud", "sideflip", "straddle", "loopavg", "loopmax",
     "pollavg", "pollmax", "period", "fishhole", "deg_spark", "deg_ripple", "deg_glow",
-    "deg_part", "rowblk", "rowblk_cap", "tod", "night",
+    "deg_part", "rowblk", "rowblk_cap", "tod", "night", "codex", "codex_all",
 ]
 ZERO_KEYS = ["over", "miss", "bad", "ovf", "hudrace", "fishband", "fishhud",
              "fishskip", "fishskip_pool", "fishhole"]

@@ -677,7 +677,7 @@ void loop() {
     else if (ch == 'l') game_touch_down(180, 620);  // 灯光
     else if (ch == 'h') game_touch_down(300, 620);  // 孵化
     else if (ch == 'B') game_touch_down(420, 620);  // 设置
-    else if (ch == 'V') game_touch_down(200, 560);  // 面板里的声音开关
+    else if (ch == 'V') game_touch_down(200, 474);  // 面板里的声音开关
     else if (ch == 'T') {  // 调试：模拟一次触摸，格式 "T320 550\n"
       char buf[32];
       const size_t n = Serial.readBytesUntil('\n', buf, sizeof(buf) - 1);
@@ -705,6 +705,22 @@ void loop() {
       const size_t n = Serial.readBytesUntil('\n', buf, sizeof(buf) - 1);
       buf[n] = 0;
       game_debug_melody_seq(buf);
+    } else if (ch == 'D') {  // 调试：图鉴，""=打印 / "Dc"=清空 / "D3"=强制孵化 3 号 / "Db3"=指定购买 3 号
+      char buf[32];
+      const size_t n = Serial.readBytesUntil('\n', buf, sizeof(buf) - 1);
+      buf[n] = 0;
+      game_debug_codex(buf);
+    } else if (ch == 'L') {  // 调试：设饥饿，格式 "L100\n"（全部）或 "L2 100\n"（只第 2 条）
+      char buf[32];
+      const size_t n = Serial.readBytesUntil('\n', buf, sizeof(buf) - 1);
+      buf[n] = 0;
+      int idx = -1;
+      float hunger = -1;
+      if (sscanf(buf, "%d %f", &idx, &hunger) == 2) {
+        game_debug_set_hunger(idx, hunger);
+      } else if (sscanf(buf, "%f", &hunger) == 1 && hunger >= 0) {
+        game_debug_set_hunger(-1, hunger);
+      }
     } else if (ch == 'X') {  // 调试：设品种，格式 "X2 6\n"
       char buf[32];
       const size_t n = Serial.readBytesUntil('\n', buf, sizeof(buf) - 1);
@@ -794,6 +810,8 @@ void loop() {
     lb.u("alert_cnt", (unsigned long)game_alert_count());
     lb.u("melody", (unsigned long)game_melody_count());
     lb.u("ensemble", (unsigned long)game_ensemble_found());
+    lb.u("codex", (unsigned long)game_codex_count());
+    lb.u("codex_all", (unsigned long)game_codex_all());
     lb.u("heap", (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     lb.u("ovf", (unsigned long)render_bin_overflow());
     lb.u("fpool", (unsigned long)render_fpool_peak());

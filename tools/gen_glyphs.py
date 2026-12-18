@@ -23,11 +23,16 @@ STRINGS = [
     "金币不足", "鱼缸已满", "水已换好", "晚安", "早安",
     "养鱼", "条", "秒", "分", "时", "天",
     "发现旋律", "再来一遍", "小星星", "两只老虎", "五声上行", "五声下行", "五声合奏",
+    "图鉴", "小丑鱼", "黄金吊", "蓝吊", "锦鲤", "霓虹灯鱼", "孔雀鱼", "斗鱼", "神仙鱼",
+    "未发现", "重复", "集齐",
 ]
+
+# 界面只用到数字、大写字母和少量符号；小写字母和其余标点不渲染，省下内部 RAM 留给光晕/图鉴
+ASCII_CHARS = " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ/+-.?%"
 
 
 def collect():
-    chars = [chr(c) for c in range(32, 127)]
+    chars = list(ASCII_CHARS)
     seen = set(chars)
     for s in STRINGS:
         for ch in s:

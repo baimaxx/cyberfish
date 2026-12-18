@@ -310,6 +310,16 @@ static const int MELODY_COIN = 25;            // 首次发现一条旋律奖励
 static const int ENSEMBLE_COIN = 100;         // 五条鱼音高凑齐一组奖励
 static const float MELODY_HOLD_SECS = 1.6f;   // 彩蛋曲播放期间不让吃食单音打断
 static const float MELODY_GAP_SECS = 10.0f;   // 两音间隔太久不算同一段音序
+// 金币开销 / 图鉴收集
+static const int WATER_COST = 10;             // 换水
+static const int REVIVE_COST = 15;            // 复活幽灵鱼
+static const int HATCH_COST = 50;             // 随机孵化
+static const int CODEX_BUY_COST = 80;         // 解锁后指定鱼种
+static const int HATCH_DUP_COIN = 20;         // 重复孵化折成金币
+static const int CODEX_ALL_COIN = 200;        // 8 种集齐彩蛋奖励
+static const int CODEX_KINDS = 8;             // 图鉴鱼种数（与 FISH_KIND_N 一致）
+static const uint32_t CODEX_ALL_MASK = (1u << CODEX_KINDS) - 1u;
+static const int CODEX_ALL_BIT = 8;           // codex_mask bit8 = 集齐彩蛋已触发
 // 各品种的条纹位置（脊盘下标 0..9）
 static const uint16_t FISH_BAND_MASK[FISH_KIND_N] = {
     0x124,  // 小丑鱼：2、5、8 三道白环
@@ -401,7 +411,7 @@ static uint32_t s_fish_in_hud = 0;        // 鱼身伸进了 ISR 直接拷 HUD �
 static int s_stage = 0;
 
 static const char *BTN_LABEL[4] = {"换水", "灯光", "孵化", "设置"};
-static const int BTN_COST[4] = {10, 0, 50, 0};
+static const int BTN_COST[4] = {WATER_COST, 0, HATCH_COST, 0};
 static const char *LIGHT_LABEL[4] = {"自动", "白天", "夜晚", "霓虹"};
 
 // 定点正弦表（Q7，一圈 64 格）：水面波形每帧要算 480 次，查表比 sinf 便宜一个数量级
@@ -428,21 +438,43 @@ static const float RAY_GROW = 0.10f;
 
 static Preferences s_prefs;
 
-// 设置面板：亮度滑块 + 声音开关。面板盖住沙底那一条，点面板外面收起。
-#define SET_Y0 444        // 面板顶边；底边就是按钮栏，按钮栏留着好收面板
-#define SET_ROW2 520      // 第二行（声音）顶边
-#define SET_TXT_DY 10     // 两行文字都从行顶下移这么多：字放大 2 倍后高 52，行高 76，正好居中
+// 覆盖面板：设置（亮度/声音/图鉴入口）和图鉴（8 种鱼卡片）。面板整行不透明盖住底层，
+// 顶栏和底栏按钮仍露在外面。点面板外面或再按一次「设置」收起。
+enum UiPanel : uint8_t { PANEL_NONE = 0, PANEL_SETTINGS, PANEL_CODEX };
+#define SET_Y0 360        // 设置面板顶边（三行，每行 76）
+#define SET_ROW2 436      // 第二行（声音）顶边
+#define SET_ROW3 512      // 第三行（图鉴入口）顶边
+#define SET_TXT_DY 10     // 每行文字从行顶下移这么多：字放大 2 倍后高 52，行高 76，正好居中
 #define SET_SL_X0 120     // 亮度滑块左右端
 #define SET_SL_X1 396
 #define SET_SL_H 28
 #define SET_SW_W 180      // 声音开关宽
 #define SET_SW_H 40
+#define CODEX_Y0 48       // 图鉴面板顶边（顶栏缓存条带以下）
+#define CODEX_TITLE_Y 54
+#define CODEX_CARD_X0 10
+#define CODEX_CARD_Y0 110
+#define CODEX_CARD_W 224
+#define CODEX_CARD_H 114
+#define CODEX_CARD_DX 232
+#define CODEX_CARD_DY 120
+#define CARD_Y0 220       // 首次发现鱼种名字卡的覆盖行区间
+#define CARD_Y1 400
 #define BRIGHT_MIN 10
 #define BRIGHT_MAX 100
 static uint8_t s_bright = 80;
 static bool s_mute = true;  // 默认静音，和出厂时一致
-static bool s_settings = false;
+static uint8_t s_panel = PANEL_NONE;
 static bool s_drag = false;  // 正在拖亮度滑块
+static uint32_t s_codex_mask = 0;  // 已发现鱼种 bit0..7，bit8 = 集齐彩蛋已触发
+static float s_card_t = 0;         // 首次发现名字卡剩余显示时间
+static uint8_t s_card_kind = 0;
+static int codex_count_bits() {
+  int n = 0;
+  for (int k = 0; k < CODEX_KINDS; k++)
+    if (s_codex_mask & (1u << k)) n++;
+  return n;
+}
 struct UiSave {
   uint8_t bright, mute;
 };
@@ -514,7 +546,7 @@ struct FishSave {
   uint8_t alive, ghost, kind, pad;
 };
 #define SAVE_MAGIC 0x43594653u
-#define SAVE_VER 3
+#define SAVE_VER 4
 struct SaveHdr {
   uint32_t magic;
   uint16_t ver;
@@ -527,8 +559,15 @@ struct SaveData {
   float water, tod;
   FishSave f[MAX_FISH];
   uint32_t melody_mask;  // 已发现旋律位图
+  uint32_t codex_mask;   // 已发现鱼种位图（bit8 = 集齐彩蛋）
 };
-// 旧 v2 记录没有旋律位图：前缀布局一致，读出时把新字段补 0。
+// 旧版前缀布局一致，读出时缺的字段补 0。
+struct SaveDataV3 {
+  int32_t coins, light;
+  float water, tod;
+  FishSave f[MAX_FISH];
+  uint32_t melody_mask;
+};
 struct SaveDataV2 {
   int32_t coins, light;
   float water, tod;
@@ -540,6 +579,7 @@ struct SaveRec {
 };
 static_assert(sizeof(FishSave) == 28, "FishSave 布局变了，老存档迁移会错位");
 static_assert(sizeof(SaveDataV2) + sizeof(SaveHdr) == 368, "v2 存档布局变了，老存档兼容会错位");
+static_assert(sizeof(SaveDataV3) + sizeof(SaveHdr) == 372, "v3 存档布局变了，老存档兼容会错位");
 static_assert(sizeof(SaveRec) <= 512, "记录必须放进 512 字节槽位");
 
 // 存档写在裸 flash 上（未占用的 spiffs 分区开头 64KB：16 个 4KB 扇区 × 每扇区 8 个 512B 槽位）。
@@ -621,6 +661,7 @@ static bool sv_write_record(const char *why) {
     r->d.f[i].pad = fish_scale_pad(f->scale);
   }
   r->d.melody_mask = s_melody_mask;
+  r->d.codex_mask = s_codex_mask;
   r->hdr.crc = sv_crc32(&r->d, sizeof(r->d));
   // flash 写期间 cache 挂起，数据源得在内部 RAM：抄到栈上再写
   uint8_t tmp[sizeof(SaveRec)];
@@ -661,6 +702,7 @@ static bool load_game() {
   static uint8_t buf[sizeof(SaveRec)];
   SaveRec best;
   bool found = false;
+  bool best_legacy = false;
   uint32_t best_slot = 0;
   struct SaveV1 {
     uint32_t magic;
@@ -681,7 +723,7 @@ static bool load_game() {
     uint16_t ver, bytes;
     memcpy(&ver, buf + 4, 2);
     memcpy(&bytes, buf + 6, 2);
-    if (ver == SAVE_VER && bytes == sizeof(SaveRec)) {  // 当前 v3：CRC 不对说明上次写一半断电，丢掉
+    if (ver == SAVE_VER && bytes == sizeof(SaveRec)) {  // 当前 v4：CRC 不对说明上次写一半断电，丢掉
       SaveRec r;
       memcpy(&r, buf, sizeof(r));
       if (r.hdr.bytes != sizeof(SaveRec) || sv_crc32(&r.d, sizeof(r.d)) != r.hdr.crc) continue;
@@ -689,8 +731,20 @@ static bool load_game() {
         best = r;
         best_slot = i;
         found = true;
+        best_legacy = false;
       }
-    } else if (ver == 2 && bytes == sizeof(SaveHdr) + sizeof(SaveDataV2)) {  // 旧 v2：没有旋律位图
+    } else if (ver == 3 && bytes == sizeof(SaveHdr) + sizeof(SaveDataV3)) {  // 旧 v3：没有图鉴位图
+      SaveRec r;
+      memset(&r, 0, sizeof(r));
+      memcpy(&r, buf, sizeof(SaveHdr) + sizeof(SaveDataV3));
+      if (sv_crc32(&r.d, sizeof(SaveDataV3)) != r.hdr.crc) continue;
+      if (!found || r.hdr.seq > best.hdr.seq) {
+        best = r;
+        best_slot = i;
+        found = true;
+        best_legacy = true;
+      }
+    } else if (ver == 2 && bytes == sizeof(SaveHdr) + sizeof(SaveDataV2)) {  // 旧 v2：没有旋律/图鉴位图
       SaveRec r;
       memset(&r, 0, sizeof(r));
       memcpy(&r, buf, sizeof(SaveHdr) + sizeof(SaveDataV2));
@@ -699,6 +753,7 @@ static bool load_game() {
         best = r;
         best_slot = i;
         found = true;
+        best_legacy = true;
       }
     } else if (word4 != 0xFFFFFFFFu && word4 <= 1000000u) {  // 老 v1 布局：magic 后紧跟 seq
       SaveV1 v1;
@@ -712,14 +767,17 @@ static bool load_game() {
   }
   SaveData d;
   d.melody_mask = 0;
+  d.codex_mask = 0;
   uint32_t src_slot = 0, src_seq = 0;
   const char *src = "";
   bool migrated = false;
+  bool legacy_codex = false;
   if (found) {
     d = best.d;
     src_slot = best_slot;
     src_seq = best.hdr.seq;
     src = "raw";
+    legacy_codex = best_legacy;
     s_sv_next = (best_slot + 1) % SV_SLOTS;
     s_sv_seq = best.hdr.seq;
   } else if (found_v1) {
@@ -732,6 +790,7 @@ static bool load_game() {
     src_seq = best_v1.seq;
     src = "v1-migrate";
     migrated = true;
+    legacy_codex = true;
   } else {  // 裸区没有存档：试更早的 NVS 存档（sv 键），迁过来
     struct SaveNvs {
       uint32_t magic;
@@ -749,6 +808,7 @@ static bool load_game() {
     memcpy(d.f, old.f, sizeof(d.f));
     src = "nvs-migrate";
     migrated = true;
+    legacy_codex = true;
   }
   if (migrated) {
     s_sv_next = 0;
@@ -762,6 +822,7 @@ static bool load_game() {
   s_water = clampf(d.water, 0, 100);
   s_tod = d.tod - (int)d.tod;
   s_melody_mask = d.melody_mask;
+  s_codex_mask = d.codex_mask;
   int n_alive = 0;
   for (int i = 0; i < MAX_FISH; i++)
     if (d.f[i].alive) n_alive++;
@@ -786,7 +847,13 @@ static bool load_game() {
     if (!s_fish[i].alive) continue;
     if (alive++ >= MAX_ALIVE) s_fish[i].alive = 0;
   }
-  if (migrated) sv_write_record("migrate");  // 迁完立刻存成 v2
+  if (legacy_codex) {  // 老存档没有图鉴位图：把当前活着的鱼种补记进去
+    for (int i = 0; i < MAX_FISH; i++)
+      if (s_fish[i].alive) s_codex_mask |= 1u << s_fish[i].kind;
+  }
+  Serial.printf("[codex] load mask=%lu n=%d seed=%d\n", (unsigned long)s_codex_mask, codex_count_bits(),
+                (int)legacy_codex);
+  if (migrated || legacy_codex) sv_write_record("migrate");  // 迁完立刻存成 v4
   return true;
 }
 
@@ -901,11 +968,11 @@ static void fish_pick_idle_target(Fish *f) {
 }
 
 // ---------------- 生成 ----------------
-static void spawn_fish(int i, bool offscreen) {
+static void spawn_fish(int i, bool offscreen, int kind = -1) {
   Fish *f = &s_fish[i];
   memset(f, 0, sizeof(*f));
   f->alive = 1;
-  f->kind = esp_random() % FISH_KIND_N;
+  f->kind = kind >= 0 ? (uint8_t)kind : (uint8_t)(esp_random() % FISH_KIND_N);
   f->growth = rnd(0.15f, 0.7f);
   f->scale = FISH_SCALE_MIN + rnd(0, 1) * FISH_SCALE_SPAN;
   f->len = fish_len(f->growth, f->scale);
@@ -1027,6 +1094,8 @@ void game_init() {
 
   if (!has) {
     for (int i = 0; i < 5; i++) spawn_fish(i, true);
+    s_codex_mask = 0;
+    for (int i = 0; i < 5; i++) s_codex_mask |= 1u << s_fish[i].kind;
     sv_write_record("init");
   } else {
     for (int i = 0; i < MAX_FISH; i++) {
@@ -1120,6 +1189,13 @@ void game_debug_set_happy(int which, float happy) {
   for (int i = 0; i < MAX_FISH; i++) {
     if (!s_fish[i].alive || (which >= 0 && i != which)) continue;
     s_fish[i].happy = clampf(happy, 0.0f, 100.0f);
+  }
+}
+
+void game_debug_set_hunger(int which, float hunger) {
+  for (int i = 0; i < MAX_FISH; i++) {
+    if (!s_fish[i].alive || (which >= 0 && i != which)) continue;
+    s_fish[i].hunger = clampf(hunger, 0.0f, 100.0f);
   }
 }
 
@@ -1281,12 +1357,115 @@ static void eat(int i, int k) {
   game_save_request();
 }
 
+// ---------------- 孵化与图鉴 ----------------
+// 孵化槽位：有空位用空位；满员时先顶替幽灵鱼，再顶替体长最小的一条（不碰长得最好的鱼）。
+static int hatch_slot() {
+  if (alive_count() < MAX_ALIVE) {
+    for (int i = 0; i < MAX_FISH; i++)
+      if (!s_fish[i].alive) return i;
+  }
+  int ghost_slot = -1, small_slot = -1;
+  for (int i = 0; i < MAX_FISH; i++) {
+    const Fish *f = &s_fish[i];
+    if (!f->alive) continue;
+    if (f->ghost) {
+      if (ghost_slot < 0) ghost_slot = i;
+      continue;
+    }
+    if (small_slot < 0 || f->len < s_fish[small_slot].len) small_slot = i;
+  }
+  if (ghost_slot >= 0) return ghost_slot;
+  return small_slot >= 0 ? small_slot : 0;
+}
+
+static void codex_check_all() {
+  if ((s_codex_mask & CODEX_ALL_MASK) != CODEX_ALL_MASK) return;
+  if (s_codex_mask & (1u << CODEX_ALL_BIT)) return;
+  s_codex_mask |= 1u << CODEX_ALL_BIT;
+  s_coins += CODEX_ALL_COIN;
+  char msg[48];
+  snprintf(msg, sizeof(msg), "图鉴集齐 +%d金币", CODEX_ALL_COIN);
+  say(msg, 4.0f);
+  confetti_burst(240.0f, 190.0f, 20);
+  buzzer_sfx(SFX_CODEX);
+  Serial.printf("[codex] all first=1 coins=%d mask=%lu\n", s_coins, (unsigned long)s_codex_mask);
+}
+
+static void codex_discover(int kind) {
+  s_codex_mask |= 1u << kind;
+  s_card_kind = (uint8_t)kind;
+  s_card_t = 3.0f;
+  s_panel = PANEL_NONE;
+  s_drag = false;
+  say("新发现", 3.0f);
+  buzzer_sfx(SFX_KIND0 + kind);
+  Serial.printf("[codex] new kind=%d mask=%lu\n", kind, (unsigned long)s_codex_mask);
+  codex_check_all();
+  game_save_request();
+}
+
+// 孵化一条指定品种：已解锁算重复孵化，折成金币不占鱼缸；未解锁就入图鉴并弹名字卡。
+static void hatch_species(int kind) {
+  if (kind < 0 || kind >= CODEX_KINDS) return;
+  if (s_coins < HATCH_COST) {
+    say("金币不足", 2.0f);
+    buzzer_sfx(SFX_ALERT);
+    return;
+  }
+  s_coins -= HATCH_COST;
+  if (s_codex_mask & (1u << kind)) {
+    s_coins += HATCH_DUP_COIN;
+    char msg[48];
+    snprintf(msg, sizeof(msg), "重复 +%d金币", HATCH_DUP_COIN);
+    say(msg, 2.5f);
+    buzzer_sfx(SFX_LEVEL);
+    Serial.printf("[codex] dup kind=%d coins=%d mask=%lu\n", kind, s_coins,
+                  (unsigned long)s_codex_mask);
+    game_save_request();
+    return;
+  }
+  const int slot = hatch_slot();
+  spawn_fish(slot, false, kind);
+  spark_add(s_fish[slot].x - 4, s_fish[slot].y - 10, 1, 2, COL_HEART, 1.4f, -26.0f);
+  Serial.printf("[codex] hatch kind=%d slot=%d coins=%d\n", kind, slot, s_coins);
+  codex_discover(kind);
+}
+
+// 图鉴里点已解锁品种：花更高价直接孵化指定鱼种（满员同样顶替幽灵/最小鱼）
+static bool codex_buy(int kind) {
+  if (kind < 0 || kind >= CODEX_KINDS || !(s_codex_mask & (1u << kind))) return false;
+  if (s_coins < CODEX_BUY_COST) {
+    say("金币不足", 2.0f);
+    buzzer_sfx(SFX_ALERT);
+    return false;
+  }
+  s_coins -= CODEX_BUY_COST;
+  const int slot = hatch_slot();
+  spawn_fish(slot, false, kind);
+  spark_add(s_fish[slot].x - 4, s_fish[slot].y - 10, 1, 2, COL_HEART, 1.4f, -26.0f);
+  say("新鱼诞生", 2.5f);
+  buzzer_sfx(SFX_ODE);
+  Serial.printf("[codex] buy kind=%d slot=%d coins=%d\n", kind, slot, s_coins);
+  game_save_request();
+  return true;
+}
+
+static int codex_card_at(int x, int y) {
+  for (int k = 0; k < CODEX_KINDS; k++) {
+    const int cx = CODEX_CARD_X0 + (k & 1) * CODEX_CARD_DX;
+    const int cy = CODEX_CARD_Y0 + (k >> 1) * CODEX_CARD_DY;
+    if (x >= cx && x < cx + CODEX_CARD_W && y >= cy && y < cy + CODEX_CARD_H) return k;
+  }
+  return -1;
+}
+
 static void do_button(int id) {
   s_btn_flash[id] = 0.28f;
   buzzer_sfx(SFX_BTN);
-  if (id == 3) {  // 设置：展开/收起面板
-    s_settings = !s_settings;
+  if (id == 3) {  // 设置：展开/收起覆盖面板（设置/图鉴都从这里收）
     s_drag = false;
+    s_card_t = 0;
+    s_panel = s_panel == PANEL_NONE ? PANEL_SETTINGS : PANEL_NONE;
     return;
   }
   if (id == 1) {
@@ -1294,32 +1473,21 @@ static void do_button(int id) {
     game_save_request();
     return;
   }
+  if (id == 2) {
+    hatch_species(esp_random() % FISH_KIND_N);
+    return;
+  }
   if (s_coins < BTN_COST[id]) {
     say("金币不足", 2.0f);
     buzzer_sfx(SFX_ALERT);
     return;
   }
-  if (id == 2 && alive_count() >= MAX_ALIVE) {
-    say("鱼缸已满", 2.0f);
-    return;
-  }
   s_coins -= BTN_COST[id];
-  if (id == 0) {
-    s_water = 100;
-    s_wave = 3.0f;
-    say("水已换好", 2.5f);
-    buzzer_sfx(SFX_WATER);
-    for (int k = 0; k < 12; k++) bubble_add(rnd(30, 450), rnd(300, 520), 1 + esp_random() % 3);
-  } else {
-    for (int i = 0; i < MAX_FISH; i++) {
-      if (s_fish[i].alive) continue;
-      spawn_fish(i, false);
-      spark_add(s_fish[i].x - 4, s_fish[i].y - 10, 1, 2, COL_HEART, 1.4f, -26.0f);
-      break;
-    }
-    say("新鱼诞生", 3.0f);
-    buzzer_sfx(SFX_ODE);
-  }
+  s_water = 100;
+  s_wave = 3.0f;
+  say("水已换好", 2.5f);
+  buzzer_sfx(SFX_WATER);
+  for (int k = 0; k < 12; k++) bubble_add(rnd(30, 450), rnd(300, 520), 1 + esp_random() % 3);
   game_save_request();
 }
 
@@ -1347,19 +1515,37 @@ void game_touch_down(int x, int y) {
     do_button(x / 120);
     return;
   }
-  if (s_settings) {
+  if (s_panel == PANEL_SETTINGS) {
     if (y < SET_Y0) {  // 点面板外面：收起
-      s_settings = false;
+      s_panel = PANEL_NONE;
       s_drag = false;
     } else if (y < SET_ROW2) {  // 亮度滑块
       s_drag = true;
       bright_from_x(x);
-    } else {  // 声音开关
+    } else if (y < SET_ROW3) {  // 声音开关
       s_mute = !s_mute;
       buzzer_set_mute(s_mute);
       save_ui();
       if (!s_mute) buzzer_sfx(SFX_BTN);
+    } else {  // 图鉴入口
+      s_panel = PANEL_CODEX;
+      s_drag = false;
     }
+    return;
+  }
+  if (s_panel == PANEL_CODEX) {
+    const int kind = codex_card_at(x, y);
+    if (kind < 0) {  // 点卡片外面收起图鉴
+      s_panel = PANEL_NONE;
+    } else if (!(s_codex_mask & (1u << kind))) {
+      say("未发现", 1.6f);
+    } else if (codex_buy(kind)) {
+      s_panel = PANEL_NONE;
+    }
+    return;
+  }
+  if (s_card_t > 0) {  // 名字卡期间点一下直接收起
+    s_card_t = 0;
     return;
   }
   if (y < TOP_HUD_H || !s_live) return;
@@ -1384,8 +1570,8 @@ void game_touch_down(int x, int y) {
   if (hit >= 0) {
     Fish *f = &s_fish[hit];
     if (f->ghost) {
-      if (s_coins >= 15) {
-        s_coins -= 15;
+      if (s_coins >= REVIVE_COST) {
+        s_coins -= REVIVE_COST;
         f->ghost = 0;
         f->ghost_t = 0;
         f->hunger = 55;
@@ -1429,6 +1615,11 @@ void game_touch_move(int x, int y) {
   wake_fish();
   if (s_drag) {
     bright_from_x(x);
+    return;
+  }
+  if (s_panel != PANEL_NONE || s_card_t > 0) {
+    s_finger = false;
+    s_feed_gesture = false;
     return;
   }
   if (y >= BOT_HUD_Y || y < TOP_HUD_H || !s_live) {
@@ -1503,6 +1694,35 @@ int game_melody_count() {
   return n;
 }
 int game_ensemble_found() { return (s_melody_mask & (1u << MELODY_ENSEMBLE_BIT)) ? 1 : 0; }
+int game_codex_count() { return codex_count_bits(); }
+int game_codex_all() { return (s_codex_mask & (1u << CODEX_ALL_BIT)) ? 1 : 0; }
+void game_debug_codex(const char *buf) {
+  if (buf[0] == 'c' || buf[0] == 'C') {
+    s_codex_mask = 0;
+    s_card_t = 0;
+    game_save_request();
+    Serial.println("[codex] cleared mask=0");
+    return;
+  }
+  if (buf[0] == 'b' || buf[0] == 'B') {
+    const int kind = atoi(buf + 1);
+    if (kind >= 0 && kind < CODEX_KINDS) codex_buy(kind);
+    return;
+  }
+  if (buf[0] == 's' || buf[0] == 'S') {
+    s_codex_mask = (uint32_t)strtoul(buf + 1, nullptr, 0);
+    s_card_t = 0;
+    game_save_request();
+    Serial.printf("[codex] set mask=%lu\n", (unsigned long)s_codex_mask);
+    return;
+  }
+  if (buf[0] >= '0' && buf[0] <= '7') {
+    hatch_species(buf[0] - '0');
+    return;
+  }
+  Serial.printf("[codex] mask=%lu n=%d all=%d card=%.1f\n", (unsigned long)s_codex_mask,
+                codex_count_bits(), game_codex_all(), s_card_t);
+}
 void game_debug_melody_seq(const char *buf) {
   if (buf[0] == 'c' || buf[0] == 'C') {
     s_melody_mask = 0;
@@ -1931,6 +2151,7 @@ void game_update(float dt) {
 
   if (s_finger) s_finger_t += dt;
   if (s_msg_t > 0) s_msg_t -= dt;
+  if (s_card_t > 0) s_card_t -= dt;
   for (int i = 0; i < 4; i++)
     if (s_btn_flash[i] > 0) s_btn_flash[i] -= dt;
 
@@ -2524,13 +2745,22 @@ void game_build(Snapshot *s, bool skip_hud) {
   }
 
   // ---- HUD ----
-  // 设置面板整行不透明：打开时通知 ISR 跳过 SET_Y0..BOT_HUD_Y 之间的底图和底层图元，
-  // ISR 先铺满 cover_col 再画面板自己的条/字。面板画在实时绘制区（444..596），
-  // 打开时每帧都要生成，否则会一帧有一帧没地闪。
-  s->cover_y0 = s_settings ? SET_Y0 : 0;
-  s->cover_y1 = s_settings ? BOT_HUD_Y : 0;
+  // 覆盖面板整行不透明：打开时通知 ISR 跳过被盖区间的底图和底层图元，ISR 先铺满
+  // cover_col 再画面板自己的条/字。面板/名字卡每帧都要生成，否则会一帧有一帧没地闪。
+  s->cover_y0 = 0;
+  s->cover_y1 = 0;
+  if (s_panel == PANEL_SETTINGS) {
+    s->cover_y0 = SET_Y0;
+    s->cover_y1 = BOT_HUD_Y;
+  } else if (s_panel == PANEL_CODEX) {
+    s->cover_y0 = CODEX_Y0;
+    s->cover_y1 = BOT_HUD_Y;
+  } else if (s_card_t > 0) {
+    s->cover_y0 = CARD_Y0;
+    s->cover_y1 = CARD_Y1;
+  }
   s->cover_col = COL_PANEL;
-  if (skip_hud && !s_settings) return;
+  if (skip_hud && s_panel == PANEL_NONE && s_card_t <= 0) return;
   if (!s_hud) {
     text_put(s, 240, 26, COL_GOLD, 1, s_msg_t > 0 ? s_msg : "", true);
     for (int i = 0; i < 13; i++) text_put(s, 0, 0, 0, 1, "", false);
@@ -2560,17 +2790,44 @@ void game_build(Snapshot *s, bool skip_hud) {
   text_put(s, 384, 2, COL_GOLD, 1, buf, false);
   for (int i = 0; i < 4; i++) text_put(s, i * 120 + 60, 612, COL_LABEL, 1, BTN_LABEL[i], true);
 
-  if (s_settings) {  // 设置面板盖住缸底，按钮栏留着好收面板；整块底色由 ISR 按 cover 区间铺
+  if (s_panel == PANEL_SETTINGS) {  // 设置面板：亮度 / 声音 / 图鉴入口
+    const int row_h = SET_ROW2 - SET_Y0;
     text_put(s, 16, SET_Y0 + SET_TXT_DY, COL_LABEL, 2, "亮度", false);
-    bar_put(s, SET_SL_X0, SET_Y0 + (SET_ROW2 - SET_Y0 - SET_SL_H) / 2, SET_SL_X1 - SET_SL_X0,
-            SET_SL_H, (s_bright - BRIGHT_MIN) * 100 / (BRIGHT_MAX - BRIGHT_MIN), COL_BTN_HI, COL_BTN);
+    bar_put(s, SET_SL_X0, SET_Y0 + (row_h - SET_SL_H) / 2, SET_SL_X1 - SET_SL_X0, SET_SL_H,
+            (s_bright - BRIGHT_MIN) * 100 / (BRIGHT_MAX - BRIGHT_MIN), COL_BTN_HI, COL_BTN);
     snprintf(buf, sizeof(buf), "%d", s_bright);
     text_put(s, 440, SET_Y0 + SET_TXT_DY, COL_MSG, 2, buf, true);
     text_put(s, 16, SET_ROW2 + SET_TXT_DY, COL_LABEL, 2, "声音", false);
-    bar_put(s, SET_SL_X0, SET_ROW2 + (BOT_HUD_Y - SET_ROW2 - SET_SW_H) / 2, SET_SW_W, SET_SW_H,
+    bar_put(s, SET_SL_X0, SET_ROW2 + (row_h - SET_SW_H) / 2, SET_SW_W, SET_SW_H,
             s_mute ? 0 : 100, COL_BTN_HI, COL_BTN);
     text_put(s, SET_SL_X0 + SET_SW_W / 2, SET_ROW2 + SET_TXT_DY, COL_MSG, 2,
              s_mute ? "关" : "开", true);
+    text_put(s, 16, SET_ROW3 + SET_TXT_DY, COL_LABEL, 2, "图鉴", false);
+    bar_put(s, SET_SL_X0, SET_ROW3 + (row_h - SET_SW_H) / 2, SET_SW_W, SET_SW_H, 100, COL_BTN, COL_BTN);
+    snprintf(buf, sizeof(buf), "%d/%d", codex_count_bits(), CODEX_KINDS);
+    text_put(s, SET_SL_X0 + SET_SW_W / 2, SET_ROW3 + SET_TXT_DY, COL_MSG, 2, buf, true);
+  }
+  if (s_panel == PANEL_CODEX) {  // 图鉴：2 列 × 4 行鱼种卡片
+    snprintf(buf, sizeof(buf), "图鉴 %d/%d", codex_count_bits(), CODEX_KINDS);
+    text_put(s, 240, CODEX_TITLE_Y, COL_GOLD, 2, buf, true);
+    for (int k = 0; k < CODEX_KINDS; k++) {
+      const int cx = CODEX_CARD_X0 + (k & 1) * CODEX_CARD_DX;
+      const int cy = CODEX_CARD_Y0 + (k >> 1) * CODEX_CARD_DY;
+      const bool got = (s_codex_mask & (1u << k)) != 0;
+      bar_put(s, cx, cy, CODEX_CARD_W, CODEX_CARD_H, 100, got ? COL_BTN : COL_BARBACK, COL_PANEL);
+      if (got) {
+        const uint16_t col = lerp565(FISH_KINDS[k].body0, COL_WHITE, 110);
+        text_put(s, cx + CODEX_CARD_W / 2, cy + 31, col, 2, FISH_KINDS[k].name, true);
+      } else {
+        text_put(s, cx + CODEX_CARD_W / 2, cy + 31, COL_DIM, 2, "未发现", true);
+      }
+    }
+  }
+  if (s_panel == PANEL_NONE && s_card_t > 0) {  // 首次发现名字卡
+    bar_put(s, 60, CARD_Y0 + 20, 360, CARD_Y1 - CARD_Y0 - 40, 100, COL_BTN, COL_PANEL);
+    text_put(s, 240, CARD_Y0 + 30, COL_GOLD, 2, "新发现", true);
+    const uint16_t col = lerp565(FISH_KINDS[s_card_kind].body0, COL_WHITE, 110);
+    text_put(s, 240, CARD_Y0 + 96, col, 2, FISH_KINDS[s_card_kind].name, true);
   }
   // 顶部 HUD 只有前三块（y 0..47）是 ISR 直接拷缓存的，第 4 块走实时路径。
   // 字格高 26，第二行原来放在 y=26，跨到 52——正好骑在 48 这条线上，
@@ -2590,7 +2847,8 @@ uint32_t game_hud_sig() {
   uint32_t sig = (uint32_t)(s_time * 8.0f) & 0xFu;
   for (int i = 0; i < 4; i++)
     if (s_btn_flash[i] > 0) sig |= 1u << (4 + i);
-  if (s_settings) sig |= 1u << 8;
+  if (s_panel != PANEL_NONE) sig |= 1u << 8;
+  if (s_card_t > 0) sig |= 1u << 9;
   sig |= (uint32_t)s_bright << 16 | (uint32_t)s_mute << 24;
   return sig;
 }

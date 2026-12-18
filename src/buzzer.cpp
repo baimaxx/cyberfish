@@ -55,13 +55,27 @@ static const char R_ARP_UP[] = "arpu:d=8,o=4,b=300:c,e,g,a,c5,4p";
 static const char R_ARP_DOWN[] = "arpd:d=8,o=4,b=300:c5,a,g,e,c,4p";
 // 五声合奏：C E G A C5 E5 G5 A5 琶音
 static const char R_ENSEMBLE[] = "ens:d=8,o=4,b=280:c,e,g,a,c5,e5,g5,4a5,4p";
+// 图鉴首次发现：8 个品种各一段五声短句
+static const char R_KIND0[] = "k0:d=8,o=4,b=300:c,e,g,e,4c";
+static const char R_KIND1[] = "k1:d=8,o=4,b=300:g,a,g,e,4g";
+static const char R_KIND2[] = "k2:d=8,o=4,b=280:e,g,c5,g,4e";
+static const char R_KIND3[] = "k3:d=8,o=4,b=260:d,e,g,e,4d";
+static const char R_KIND4[] = "k4:d=8,o=4,b=320:c5,a,g,a,4c5";
+static const char R_KIND5[] = "k5:d=8,o=4,b=300:a,c5,a,g,4a";
+static const char R_KIND6[] = "k6:d=8,o=4,b=290:e,g,a,c5,4a";
+static const char R_KIND7[] = "k7:d=8,o=4,b=250:c,e,d,g,4e";
+// 图鉴 8 种集齐彩蛋
+static const char R_CODEX[] = "codex:d=8,o=4,b=300:c,e,g,c5,e5,g5,4c6,4p";
 
 static const Sfx SFX[SFX_COUNT] = {
     {S_ALERT, 10, nullptr},       {S_BTN, 4, nullptr},        {S_SHAKE, 8, nullptr},
     {nullptr, 0, R_DIE},          {nullptr, 0, R_LIFE},       {S_BOOT, 10, nullptr},
     {S_WATER, 10, nullptr},       {nullptr, 0, R_COIN},       {S_ODE, 30, nullptr},
     {nullptr, 0, R_TWINKLE},      {nullptr, 0, R_TIGER},      {nullptr, 0, R_ARP_UP},
-    {nullptr, 0, R_ARP_DOWN},     {nullptr, 0, R_ENSEMBLE},
+    {nullptr, 0, R_ARP_DOWN},     {nullptr, 0, R_ENSEMBLE},   {nullptr, 0, R_KIND0},
+    {nullptr, 0, R_KIND1},        {nullptr, 0, R_KIND2},      {nullptr, 0, R_KIND3},
+    {nullptr, 0, R_KIND4},        {nullptr, 0, R_KIND5},      {nullptr, 0, R_KIND6},
+    {nullptr, 0, R_KIND7},        {nullptr, 0, R_CODEX},
 };
 
 static constexpr int MAX_TUNE = 64;

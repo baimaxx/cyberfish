@@ -94,8 +94,8 @@ enum {
 #define RIPPLE_RMAX 110                    // 涟漪半径上限：0.6s 长到 106
 #define RIPPLE_ROWS (2 * (RIPPLE_RMAX + 2) + 1)
 #define MAX_SPARK 24
-#define MAX_TEXT 20
-#define MAX_BAR 12
+#define MAX_TEXT 24
+#define MAX_BAR 16
 #define MAX_RAYS 5
 #define NLEVEL 12
 #define BIN_CAP 96

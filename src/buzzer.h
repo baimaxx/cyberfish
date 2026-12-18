@@ -37,5 +37,14 @@ enum {
   SFX_ARP_UP,    // 吃食旋律彩蛋：五声上行
   SFX_ARP_DOWN,  // 吃食旋律彩蛋：五声下行
   SFX_ENSEMBLE,  // 五条鱼音高凑齐一组：五声合奏
+  SFX_KIND0,     // 图鉴首次发现：各品种专属小旋律
+  SFX_KIND1,
+  SFX_KIND2,
+  SFX_KIND3,
+  SFX_KIND4,
+  SFX_KIND5,
+  SFX_KIND6,
+  SFX_KIND7,
+  SFX_CODEX,     // 图鉴 8 种集齐彩蛋
   SFX_COUNT
 };
