@@ -176,6 +176,27 @@ struct Fish {
   float depth;
   int food;
   int8_t side, side_naive;  // 背侧取哪个垂线（±1）；side_naive 只给诊断用
+  uint8_t state, target;    // FishState / FishTarget
+  float state_t;            // 进入当前状态多久
+  float show_t;             // 表演剩余时间（第 6 项挂点，>0 = 表演态）
+  float rest_t;             // 休憩/深睡剩余时间（第 7 项挂点，>0 = 深睡态）
+  float home_x, home_y;     // 性格点坐标
+};
+
+enum FishHome : uint8_t { HOME_RANDOM = 0, HOME_PLANT, HOME_SAND, HOME_CENTER };
+enum FishState : uint8_t { FSTATE_IDLE = 0, FSTATE_SLEEP, FSTATE_SCARED, FSTATE_SHOW };
+enum FishTarget : uint8_t { FTARGET_NONE = 0, FTARGET_FOOD, FTARGET_FINGER, FTARGET_HOME, FTARGET_RANDOM };
+
+// 行为参数：速度、性格点和后续玩法都从这张表读（第 6/7/10 项在此挂接）
+struct FishBehav {
+  float cruise;     // 巡游速度倍率
+  float chase;      // 追食/追手指速度倍率
+  float rest_bias;  // 空闲时去性格点的概率 0..1
+  uint8_t home;     // 性格点类型 FishHome
+  float school;     // 群游倾向（第 10 项挂点）
+  float territory;  // 领地意识（第 10 项挂点）
+  float show;       // 表演倾向（第 6 项挂点）
+  float sleep;      // 休憩/深睡倾向（第 7 项挂点）
 };
 
 // 鱼的品种。颜色照着真鱼配：体色头→尾渐变，band 是条纹/斑块色，band_mask 的第 k 位
@@ -184,40 +205,49 @@ struct FishKind {
   const char *name;
   uint16_t body0, body1, band, rim, hi;
   uint16_t fin[3];
+  FishBehav bh;
 };
 static const FishKind FISH_KINDS[] = {
-    // 小丑鱼：橙身三道白环
+    // 小丑鱼：橙身三道白环；贴水草
     {"小丑鱼", rgb565(255, 118, 26), rgb565(240, 92, 16), rgb565(250, 250, 244),
      rgb565(60, 26, 10), rgb565(255, 190, 130),
-     {rgb565(250, 110, 20), rgb565(255, 130, 40), rgb565(245, 105, 25)}},
+     {rgb565(250, 110, 20), rgb565(255, 130, 40), rgb565(245, 105, 25)},
+     {0.95f, 1.00f, 0.55f, HOME_PLANT, 0.20f, 0.15f, 0.50f, 1.0f}},
     // 黄金吊：通体明黄
     {"黄金吊", rgb565(252, 214, 32), rgb565(236, 186, 18), 0,
      rgb565(150, 110, 8), rgb565(255, 246, 170),
-     {rgb565(248, 205, 28), rgb565(250, 210, 34), rgb565(240, 195, 24)}},
+     {rgb565(248, 205, 28), rgb565(250, 210, 34), rgb565(240, 195, 24)},
+     {1.05f, 1.05f, 0.30f, HOME_CENTER, 0.30f, 0.20f, 0.45f, 0.9f}},
     // 蓝吊：宝蓝身、黑纹、黄尾
     {"蓝吊", rgb565(28, 84, 214), rgb565(18, 58, 176), rgb565(14, 16, 30),
      rgb565(10, 20, 60), rgb565(110, 170, 255),
-     {rgb565(250, 212, 44), rgb565(24, 70, 196), rgb565(24, 70, 196)}},
-    // 锦鲤：白底红斑
+     {rgb565(250, 212, 44), rgb565(24, 70, 196), rgb565(24, 70, 196)},
+     {1.05f, 1.05f, 0.30f, HOME_CENTER, 0.40f, 0.20f, 0.40f, 0.9f}},
+    // 锦鲤：白底红斑；喜在底层游
     {"锦鲤", rgb565(244, 242, 236), rgb565(236, 232, 224), rgb565(222, 58, 34),
      rgb565(120, 120, 120), rgb565(255, 255, 255),
-     {rgb565(226, 70, 44), rgb565(244, 240, 234), rgb565(244, 240, 234)}},
-    // 霓虹灯鱼：前半身霓虹蓝、后半身红
+     {rgb565(226, 70, 44), rgb565(244, 240, 234), rgb565(244, 240, 234)},
+     {0.95f, 1.00f, 0.35f, HOME_SAND, 0.15f, 0.25f, 0.35f, 1.2f}},
+    // 霓虹灯鱼：前半身霓虹蓝、后半身红；群游
     {"霓虹灯鱼", rgb565(64, 206, 255), rgb565(214, 44, 44), 0,
      rgb565(12, 40, 70), rgb565(190, 246, 255),
-     {rgb565(224, 52, 52), rgb565(72, 196, 248), rgb565(206, 214, 224)}},
+     {rgb565(224, 52, 52), rgb565(72, 196, 248), rgb565(206, 214, 224)},
+     {1.15f, 1.10f, 0.20f, HOME_CENTER, 0.90f, 0.05f, 0.30f, 0.8f}},
     // 孔雀鱼：灰橄榄身、橙红大尾
     {"孔雀鱼", rgb565(168, 176, 168), rgb565(132, 148, 170), rgb565(60, 70, 84),
      rgb565(70, 78, 88), rgb565(226, 232, 236),
-     {rgb565(255, 86, 52), rgb565(255, 150, 64), rgb565(214, 220, 228)}},
-    // 斗鱼：深红身、蓝紫鳍
+     {rgb565(255, 86, 52), rgb565(255, 150, 64), rgb565(214, 220, 228)},
+     {1.00f, 1.00f, 0.45f, HOME_PLANT, 0.35f, 0.10f, 0.50f, 1.0f}},
+    // 斗鱼：深红身、蓝紫鳍；圈地盘
     {"斗鱼", rgb565(206, 24, 48), rgb565(160, 12, 66), 0,
      rgb565(70, 6, 20), rgb565(255, 128, 150),
-     {rgb565(62, 64, 224), rgb565(196, 30, 70), rgb565(86, 44, 206)}},
+     {rgb565(62, 64, 224), rgb565(196, 30, 70), rgb565(86, 44, 206)},
+     {0.85f, 0.95f, 0.30f, HOME_CENTER, 0.10f, 0.90f, 0.70f, 0.9f}},
     // 神仙鱼：银身黑横纹
     {"神仙鱼", rgb565(226, 230, 236), rgb565(204, 210, 220), rgb565(22, 24, 30),
      rgb565(90, 96, 106), rgb565(255, 255, 255),
-     {rgb565(190, 196, 206), rgb565(40, 44, 54), rgb565(206, 212, 220)}},
+     {rgb565(190, 196, 206), rgb565(40, 44, 54), rgb565(206, 212, 220)},
+     {0.90f, 0.95f, 0.40f, HOME_PLANT, 0.25f, 0.35f, 0.45f, 1.1f}},
 };
 #define FISH_KIND_N ((int)(sizeof(FISH_KINDS) / sizeof(FISH_KINDS[0])))
 // 各品种的条纹位置（脊盘下标 0..9）
@@ -668,6 +698,54 @@ static bool load_game() {
   return true;
 }
 
+// 性格点：按品种从水草里挑一株或选一片区域，带点随机偏移，免得同种鱼挤在一个点上
+static void fish_init_home(Fish *f) {
+  const uint8_t home = FISH_KINDS[f->kind].bh.home;
+  float x, y;
+  if (home == HOME_PLANT) {
+    int cand[MAX_PLANT], n = 0;
+    for (int i = 0; i < MAX_PLANT; i++)
+      if (s_plant[i].kind == 0) cand[n++] = i;
+    const Plant *p = &s_plant[cand[esp_random() % n]];
+    x = p->x + rnd(-24.0f, 24.0f);
+    y = render_sand_top((int)clampf(p->x, 0, SCR_W - 1)) - rnd(34.0f, 70.0f);
+  } else if (home == HOME_SAND) {
+    x = rnd(60.0f, 420.0f);
+    y = render_sand_top((int)x) - rnd(26.0f, 46.0f);
+  } else if (home == HOME_CENTER) {
+    x = rnd(150.0f, 330.0f);
+    y = rnd(190.0f, 330.0f);
+  } else {
+    x = rnd(50.0f, 430.0f);
+    y = rnd(90.0f, 490.0f);
+  }
+  f->home_x = clampf(x, 50.0f, 430.0f);
+  f->home_y = clampf(y, 90.0f, 495.0f);
+}
+
+// 状态切换统一入口：只在真正换状态时清零 state_t，后续玩法在切换点挂音效/特效
+static void fish_set_state(Fish *f, uint8_t st) {
+  if (f->state == st) return;
+  f->state = st;
+  f->state_t = 0;
+}
+
+// 空闲目标：按品种概率去性格点附近，没掷中就在缸里随机换点
+static void fish_pick_idle_target(Fish *f) {
+  const FishBehav *b = &FISH_KINDS[f->kind].bh;
+  if (rnd(0.0f, 1.0f) < b->rest_bias) {
+    f->tx = clampf(f->home_x + rnd(-14.0f, 14.0f), 50.0f, 430.0f);
+    f->ty = clampf(f->home_y + rnd(-12.0f, 12.0f), 90.0f, 495.0f);
+    f->target = FTARGET_HOME;
+    f->t_next = s_time + rnd(4, 9);
+  } else {
+    f->tx = rnd(50, 430);
+    f->ty = rnd(90, 490);
+    f->target = FTARGET_RANDOM;
+    f->t_next = s_time + rnd(3, 8);
+  }
+}
+
 // ---------------- 生成 ----------------
 static void spawn_fish(int i, bool offscreen) {
   Fish *f = &s_fish[i];
@@ -686,6 +764,7 @@ static void spawn_fish(int i, bool offscreen) {
   f->ty = rnd(100, 480);
   f->t_next = s_time + rnd(1, 4);
   f->food = -1;
+  fish_init_home(f);
   if (offscreen) {
     const bool left = esp_random() & 1;
     f->x = left ? -80.0f : SCR_W + 80.0f;
@@ -805,6 +884,7 @@ void game_init() {
       s_fish[i].heading = rnd(-0.4f, 0.4f);
       s_fish[i].phase = rnd(0, 6.28f);
       s_fish[i].food = -1;
+      fish_init_home(&s_fish[i]);
     }
     if (alive_count() == 0) spawn_fish(0, true);
   }
@@ -850,7 +930,10 @@ void game_set_tod(float t) { s_tod = t - (int)t; }
 // 调试用：把活着的鱼的品种全部重新随机
 void game_debug_roll_kind() {
   for (int i = 0; i < MAX_FISH; i++)
-    if (s_fish[i].alive) s_fish[i].kind = esp_random() % FISH_KIND_N;
+    if (s_fish[i].alive) {
+      s_fish[i].kind = esp_random() % FISH_KIND_N;
+      fish_init_home(&s_fish[i]);
+    }
 }
 
 // 调试用：把指定槽位的鱼设成指定体长（不用真喂），用来测多大的鱼会超 DMA 窗口。
@@ -1078,6 +1161,8 @@ static void update_fish(float dt, float night) {
     f->age += dt;
     if (f->flash > 0) f->flash -= dt * 3.0f;
     if (f->scare > 0) f->scare -= dt;
+    if (f->show_t > 0) f->show_t -= dt;
+    if (f->rest_t > 0) f->rest_t -= dt;
 
     f->hunger -= dt * 0.14f * (s_water < 20 ? 2.0f : 1.0f);
     if (f->hunger < 0) f->hunger = 0;
@@ -1092,6 +1177,14 @@ static void update_fish(float dt, float night) {
     } else if (f->ghost_t > 0) {
       f->ghost_t -= dt * 2.0f;
     }
+
+    // 状态优先级：受惊 > 表演 > 深睡 > 空闲（幽灵不表演不深睡）
+    uint8_t st = FSTATE_IDLE;
+    if (f->scare > 0) st = FSTATE_SCARED;
+    else if (!f->ghost && f->show_t > 0) st = FSTATE_SHOW;
+    else if (!f->ghost && f->rest_t > 0) st = FSTATE_SLEEP;
+    fish_set_state(f, st);
+    f->state_t += dt;
 
     f->food = -1;
     if (!f->ghost) {
@@ -1116,22 +1209,44 @@ static void update_fish(float dt, float night) {
       }
     }
 
+    // 目标优先级：食物 > 手指 > 休憩/性格点 > 随机
     if (f->food >= 0) {
       f->tx = s_food[f->food].x;
       f->ty = s_food[f->food].y;
+      f->target = FTARGET_FOOD;
     } else if (s_finger && s_finger_t > 0.6f && !f->ghost) {
       f->tx = (float)s_finger_x;
       f->ty = (float)s_finger_y + 26.0f;
-    } else if (s_time > f->t_next ||
+      f->target = FTARGET_FINGER;
+    } else if (f->state == FSTATE_SLEEP) {
+      // 深睡：在性格点附近慢慢换位置（第 7 项在状态切换处挂休憩表现）
+      if (f->target != FTARGET_HOME || s_time > f->t_next ||
+          (fabsf(f->tx - f->x) < 24.0f && fabsf(f->ty - f->y) < 24.0f)) {
+        f->tx = clampf(f->home_x + rnd(-30.0f, 30.0f), 50.0f, 430.0f);
+        f->ty = clampf(f->home_y + rnd(-22.0f, 22.0f), 90.0f, 495.0f);
+        f->target = FTARGET_HOME;
+        f->t_next = s_time + rnd(5, 10);
+      }
+    } else if (f->state == FSTATE_SHOW) {
+      // 表演：绕着性格点转圈（第 6 项在状态切换处挂跳跃/爱心）
+      const float ang = s_ang * 1.6f + (float)i * 1.3f;
+      f->tx = clampf(f->home_x + cosf(ang) * 55.0f, 50.0f, 430.0f);
+      f->ty = clampf(f->home_y + sinf(ang) * 40.0f, 90.0f, 495.0f);
+      f->target = FTARGET_HOME;
+    } else if (s_time > f->t_next || f->target == FTARGET_FOOD || f->target == FTARGET_FINGER ||
                (fabsf(f->tx - f->x) < 34.0f && fabsf(f->ty - f->y) < 34.0f)) {
-      f->tx = rnd(50, 430);
-      f->ty = rnd(90, 490);
-      f->t_next = s_time + rnd(3, 8);
+      fish_pick_idle_target(f);
     }
 
     const float dx = f->tx - f->x, dy = f->ty - f->y;
     const float d = sqrtf(dx * dx + dy * dy) + 0.001f;
-    float sp = f->ghost ? 16.0f : (f->food >= 0 ? 150.0f : 38.0f + 30.0f * f->depth);
+    const FishBehav *b = &FISH_KINDS[f->kind].bh;
+    float sp;
+    if (f->ghost) sp = 16.0f;
+    else if (f->food >= 0) sp = 150.0f * b->chase;
+    else if (f->target == FTARGET_FINGER) sp = (38.0f + 30.0f * f->depth) * b->cruise * b->chase;
+    else sp = (38.0f + 30.0f * f->depth) * b->cruise;
+    if (f->state == FSTATE_SLEEP) sp *= 0.45f;
     if (f->scare > 0) sp = 300.0f;
     sp *= 1.0f - 0.45f * night;
     float ax = dx / d * sp, ay = dy / d * sp;
@@ -1955,8 +2070,9 @@ void game_fish_states() {
   for (int i = 0; i < MAX_FISH; i++) {
     const Fish &f = s_fish[i];
     if (!f.alive) continue;
-    Serial.printf("[fishst] %d %s len=%.0f ghost=%d hunger=%.0f happy=%.0f age=%.0f\n", i,
-                  FISH_KINDS[f.kind].name, f.len, (int)f.ghost, f.hunger, f.happy, f.age);
+    Serial.printf("[fishst] %d %s len=%.0f ghost=%d hunger=%.0f happy=%.0f age=%.0f state=%d target=%d\n",
+                  i, FISH_KINDS[f.kind].name, f.len, (int)f.ghost, f.hunger, f.happy, f.age,
+                  (int)f.state, (int)f.target);
   }
 }
 uint32_t game_fish_in_hud() { return s_fish_in_hud; }
