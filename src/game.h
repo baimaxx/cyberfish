@@ -20,6 +20,7 @@ void game_bake_stat(uint32_t *out, bool reset);
 void game_save_erase();       // 串口调试用：擦掉裸存档区
 void game_debug_roll_kind();               // 串口调试用：把活着的鱼的品种全部重新随机
 void game_debug_set_len(int which, float len);  // 串口调试用：把指定槽位的鱼设成指定体长
+void game_debug_set_happy(int which, float happy);  // 串口调试用：把指定槽位的鱼设成指定心情
 
 void game_touch_down(int x, int y);
 void game_touch_move(int x, int y);
@@ -27,6 +28,8 @@ void game_touch_up();
 void game_shake(float strength);
 
 int game_fish_alive();
+int game_coins();
+uint32_t game_happy_coin();         // 诊断：高心情吐出的金币累计
 uint32_t game_hud_sig();  // HUD 内容变了就换一个值，主循环据此重画 HUD 条带
 uint32_t game_fish_band_missing();  // 诊断：有鱼的绘制格没进某个 16 行块的分桶表
 void game_fish_states();           // 调试：打印每条鱼的品种/体长/幽灵态/饥饿度

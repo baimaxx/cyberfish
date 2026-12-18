@@ -711,6 +711,17 @@ void loop() {
       } else if (sscanf(buf, "%f", &len) == 1 && len > 0) {
         game_debug_set_len(-1, len);
       }
+    } else if (ch == 'A') {  // 调试：设心情，格式 "A100\n"（全部）或 "A2 20\n"（只第 2 条）
+      char buf[32];
+      const size_t n = Serial.readBytesUntil('\n', buf, sizeof(buf) - 1);
+      buf[n] = 0;
+      int idx = -1;
+      float happy = -1;
+      if (sscanf(buf, "%d %f", &idx, &happy) == 2) {
+        game_debug_set_happy(idx, happy);
+      } else if (sscanf(buf, "%f", &happy) == 1 && happy >= 0) {
+        game_debug_set_happy(-1, happy);
+      }
     }
   }
 
@@ -752,6 +763,8 @@ void loop() {
     lb.u("miss", (unsigned long)(mi - last_miss));
     lb.u("bad", (unsigned long)(bf - last_bad));
     lb.u("fish", (unsigned long)game_fish_alive());
+    lb.u("coins", (unsigned long)game_coins());
+    lb.u("happy_coin", (unsigned long)game_happy_coin());
     lb.u("heap", (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     lb.u("ovf", (unsigned long)render_bin_overflow());
     lb.u("fpool", (unsigned long)render_fpool_peak());

@@ -181,6 +181,10 @@ struct Fish {
   float show_t;             // 表演剩余时间（第 6 项挂点，>0 = 表演态）
   float rest_t;             // 休憩/深睡剩余时间（第 7 项挂点，>0 = 深睡态）
   float home_x, home_y;     // 性格点坐标
+  float show_x, show_y;     // 表演锚点（开始表演时鱼的位置）
+  float show_fx_t;          // 下次冒爱心的倒计时
+  float show_wait;          // 距下次表演的倒计时
+  float coin_t;             // 距下次吐金币的倒计时
 };
 
 enum FishHome : uint8_t { HOME_RANDOM = 0, HOME_PLANT, HOME_SAND, HOME_CENTER };
@@ -250,6 +254,17 @@ static const FishKind FISH_KINDS[] = {
      {0.90f, 0.95f, 0.40f, HOME_PLANT, 0.25f, 0.35f, 0.45f, 1.1f}},
 };
 #define FISH_KIND_N ((int)(sizeof(FISH_KINDS) / sizeof(FISH_KINDS[0])))
+// ---- 心情（happy）参数：高心情表演/吐金币/亮色/快长，低心情躲水草/少动 ----
+static const float HAPPY_HI = 75.0f;              // 高心情阈值
+static const float HAPPY_LO = 30.0f;              // 低心情阈值
+static const float HAPPY_DECAY = 0.02f;           // 每秒自然回落
+static const float HAPPY_SHOW_WAIT_MIN = 16.0f;   // 两次表演间隔（秒，再按品种 show 倾向缩放）
+static const float HAPPY_SHOW_WAIT_MAX = 34.0f;
+static const float HAPPY_SHOW_TIME = 3.2f;        // 单次表演基础时长
+static const float HAPPY_COIN_WAIT_MIN = 16.0f;   // 高心情吐金币周期（秒）
+static const float HAPPY_COIN_WAIT_MAX = 28.0f;
+static const float HAPPY_GROW_MUL = 1.25f;        // 高心情成长倍率
+static const float HAPPY_LO_SPEED = 0.55f;        // 低心情巡游速度倍率
 // 各品种的条纹位置（脊盘下标 0..9）
 static const uint16_t FISH_BAND_MASK[FISH_KIND_N] = {
     0x124,  // 小丑鱼：2、5、8 三道白环
@@ -326,6 +341,7 @@ static float s_night_prev = 0;
 static char s_msg[48];
 static float s_msg_t = 0;
 static uint32_t s_fish_band_missing = 0;  // 有鱼的绘制格没进某个 16 行块的分桶表
+static uint32_t s_happy_coin = 0;         // 诊断：高心情吐出的金币累计
 static uint32_t s_side_flip = 0;          // 诊断：背侧朝向按老规则这一帧翻了的次数
 static uint32_t s_hud_straddle = 0;       // 诊断：跨在 HUD 缓存边界上的图元数
 static uint32_t s_fish_in_hud = 0;        // 鱼身伸进了 ISR 直接拷 HUD 缓存的那几行
@@ -730,8 +746,43 @@ static void fish_set_state(Fish *f, uint8_t st) {
   f->state_t = 0;
 }
 
-// 空闲目标：按品种概率去性格点附近，没掷中就在缸里随机换点
+// 低心情：躲到最近的水草边，慢慢挪
+static void fish_hide_target(Fish *f) {
+  int best = 0;
+  float best_d2 = 1e30f;
+  for (int i = 0; i < MAX_PLANT; i++) {
+    if (s_plant[i].kind != 0) continue;
+    const float dx = s_plant[i].x - f->x;
+    if (dx * dx < best_d2) {
+      best_d2 = dx * dx;
+      best = i;
+    }
+  }
+  const Plant *p = &s_plant[best];
+  const float side = f->x < p->x ? -1.0f : 1.0f;
+  const float st = render_sand_top((int)clampf(p->x, 0, SCR_W - 1));
+  f->tx = clampf(p->x + side * rnd(16.0f, 28.0f), 50.0f, 430.0f);
+  f->ty = clampf(st - rnd(28.0f, 52.0f), 90.0f, 495.0f);
+  f->target = FTARGET_HOME;
+  f->t_next = s_time + rnd(5, 10);
+}
+
+// 开始一次表演：锚定当前位置，时长和后续间隔受品种 show 倾向影响
+static void fish_begin_show(Fish *f) {
+  const FishBehav *b = &FISH_KINDS[f->kind].bh;
+  f->show_x = clampf(f->x, 85.0f, 395.0f);
+  f->show_y = clampf(f->y, 130.0f, 450.0f);
+  f->show_t = HAPPY_SHOW_TIME * (0.8f + 0.4f * b->show);
+  f->show_fx_t = 0.15f;
+  f->show_wait = rnd(HAPPY_SHOW_WAIT_MIN, HAPPY_SHOW_WAIT_MAX) * (1.3f - b->show);
+}
+
+// 空闲目标：低心情躲水草边；否则按品种概率去性格点附近，没掷中就在缸里随机换点
 static void fish_pick_idle_target(Fish *f) {
+  if (f->happy <= HAPPY_LO) {
+    fish_hide_target(f);
+    return;
+  }
   const FishBehav *b = &FISH_KINDS[f->kind].bh;
   if (rnd(0.0f, 1.0f) < b->rest_bias) {
     f->tx = clampf(f->home_x + rnd(-14.0f, 14.0f), 50.0f, 430.0f);
@@ -765,6 +816,8 @@ static void spawn_fish(int i, bool offscreen) {
   f->t_next = s_time + rnd(1, 4);
   f->food = -1;
   fish_init_home(f);
+  f->show_wait = rnd(HAPPY_SHOW_WAIT_MIN * 0.4f, HAPPY_SHOW_WAIT_MAX * 0.6f);
+  f->coin_t = rnd(HAPPY_COIN_WAIT_MIN, HAPPY_COIN_WAIT_MAX);
   if (offscreen) {
     const bool left = esp_random() & 1;
     f->x = left ? -80.0f : SCR_W + 80.0f;
@@ -885,6 +938,8 @@ void game_init() {
       s_fish[i].phase = rnd(0, 6.28f);
       s_fish[i].food = -1;
       fish_init_home(&s_fish[i]);
+      s_fish[i].show_wait = rnd(HAPPY_SHOW_WAIT_MIN * 0.4f, HAPPY_SHOW_WAIT_MAX * 0.6f);
+      s_fish[i].coin_t = rnd(HAPPY_COIN_WAIT_MIN, HAPPY_COIN_WAIT_MAX);
     }
     if (alive_count() == 0) spawn_fish(0, true);
   }
@@ -947,6 +1002,14 @@ void game_debug_set_len(int which, float len) {
   }
 }
 
+// 调试用：把指定槽位的鱼设成指定心情（0..100），which < 0 表示活着的全设
+void game_debug_set_happy(int which, float happy) {
+  for (int i = 0; i < MAX_FISH; i++) {
+    if (!s_fish[i].alive || (which >= 0 && i != which)) continue;
+    s_fish[i].happy = clampf(happy, 0.0f, 100.0f);
+  }
+}
+
 // ---------------- 鱼缸当乐器 ----------------
 // 五声音阶（C D E G A）十个音，从低到高。最高 880Hz：再高半周期就短到 I2C 翻转的延迟
 // 吃不消，听起来会发刺。
@@ -972,7 +1035,8 @@ static void eat(int i, int k) {
   } else {
     f->hunger = fminf(100.0f, f->hunger + 22.0f);
     f->happy = fminf(100.0f, f->happy + 8.0f);
-    const float g = fminf(fish_growth_max(f->scale), f->growth + 0.05f);
+    const float gain = 0.05f * (f->happy >= HAPPY_HI ? HAPPY_GROW_MUL : 1.0f);
+    const float g = fminf(fish_growth_max(f->scale), f->growth + gain);
     if ((int)(g * 5) != (int)(f->growth * 5)) {
       say("成长", 2.0f);
       buzzer_sfx(SFX_LEVEL);
@@ -1152,6 +1216,8 @@ void game_shake(float strength) {
 }
 
 int game_fish_alive() { return alive_count(); }
+int game_coins() { return s_coins; }
+uint32_t game_happy_coin() { return s_happy_coin; }
 
 // ---------------- 仿真 ----------------
 static void update_fish(float dt, float night) {
@@ -1166,6 +1232,8 @@ static void update_fish(float dt, float night) {
 
     f->hunger -= dt * 0.14f * (s_water < 20 ? 2.0f : 1.0f);
     if (f->hunger < 0) f->hunger = 0;
+    f->happy -= dt * HAPPY_DECAY;
+    if (f->happy < 0) f->happy = 0;
     if (f->hunger <= 0.0f && !f->ghost) {
       f->ghost_t += dt;
       if (f->ghost_t > 18.0f) {
@@ -1176,6 +1244,21 @@ static void update_fish(float dt, float night) {
       }
     } else if (f->ghost_t > 0) {
       f->ghost_t -= dt * 2.0f;
+    }
+
+    // 高心情：到点表演、到点吐 1 金币（幽灵/深睡/受惊时不触发）
+    if (!f->ghost && f->rest_t <= 0 && f->happy >= HAPPY_HI) {
+      if (f->show_t <= 0 && f->scare <= 0) {
+        f->show_wait -= dt;
+        if (f->show_wait <= 0) fish_begin_show(f);
+      }
+      f->coin_t -= dt;
+      if (f->coin_t <= 0) {
+        f->coin_t = rnd(HAPPY_COIN_WAIT_MIN, HAPPY_COIN_WAIT_MAX);
+        s_coins++;
+        s_happy_coin++;
+        spark_add(f->x - 5, f->y - 12, 0, 3, COL_GOLD, 0.9f, -36.0f);
+      }
     }
 
     // 状态优先级：受惊 > 表演 > 深睡 > 空闲（幽灵不表演不深睡）
@@ -1228,14 +1311,22 @@ static void update_fish(float dt, float night) {
         f->t_next = s_time + rnd(5, 10);
       }
     } else if (f->state == FSTATE_SHOW) {
-      // 表演：绕着性格点转圈（第 6 项在状态切换处挂跳跃/爱心）
-      const float ang = s_ang * 1.6f + (float)i * 1.3f;
-      f->tx = clampf(f->home_x + cosf(ang) * 55.0f, 50.0f, 430.0f);
-      f->ty = clampf(f->home_y + sinf(ang) * 40.0f, 90.0f, 495.0f);
+      // 表演：围着开始位置转圈并上下小跳
+      const float ang = s_ang * 2.2f + (float)i * 1.3f;
+      const float hop = fabsf(sinf(s_ang * 4.0f + (float)i)) * 14.0f;
+      f->tx = clampf(f->show_x + cosf(ang) * 38.0f, 50.0f, 430.0f);
+      f->ty = clampf(f->show_y + sinf(ang) * 24.0f - hop, 90.0f, 495.0f);
       f->target = FTARGET_HOME;
     } else if (s_time > f->t_next || f->target == FTARGET_FOOD || f->target == FTARGET_FINGER ||
                (fabsf(f->tx - f->x) < 34.0f && fabsf(f->ty - f->y) < 34.0f)) {
       fish_pick_idle_target(f);
+    }
+    if (f->state == FSTATE_SHOW) {
+      f->show_fx_t -= dt;
+      if (f->show_fx_t <= 0) {
+        f->show_fx_t = rnd(0.5f, 0.75f);
+        spark_add(f->x - 4, f->y - 14, 1, 2, COL_HEART, 1.2f, -30.0f);
+      }
     }
 
     const float dx = f->tx - f->x, dy = f->ty - f->y;
@@ -1247,6 +1338,8 @@ static void update_fish(float dt, float night) {
     else if (f->target == FTARGET_FINGER) sp = (38.0f + 30.0f * f->depth) * b->cruise * b->chase;
     else sp = (38.0f + 30.0f * f->depth) * b->cruise;
     if (f->state == FSTATE_SLEEP) sp *= 0.45f;
+    if (f->state == FSTATE_SHOW) sp *= 1.25f;
+    if (f->happy <= HAPPY_LO && f->food < 0) sp *= HAPPY_LO_SPEED;
     if (f->scare > 0) sp = 300.0f;
     sp *= 1.0f - 0.45f * night;
     float ax = dx / d * sp, ay = dy / d * sp;
@@ -1711,6 +1804,22 @@ static void build_fish(Snapshot *s, Fish *f) {
   o->pal[FP_GLOW] = dim565(kd.body0, 90);
   o->pal[FP_EYE] = COL_WHITE;
   o->pal[FP_PUPIL] = rgb565(8, 12, 28);
+  // 心情改发色：开心往白里提亮，低落整体压暗
+  if (f->happy >= HAPPY_HI) {
+    const int t = (int)((f->happy - HAPPY_HI) * 64.0f / (100.0f - HAPPY_HI));
+    for (int k = 0; k < SPINE_N; k++) o->pal[FP_DISC + k] = lerp565(o->pal[FP_DISC + k], COL_WHITE, t);
+    for (int k = 0; k < 3; k++) o->pal[FP_FIN + k] = lerp565(o->pal[FP_FIN + k], COL_WHITE, t);
+    o->pal[FP_RIM] = lerp565(o->pal[FP_RIM], COL_WHITE, t);
+    o->pal[FP_HI] = lerp565(o->pal[FP_HI], COL_WHITE, t);
+    o->pal[FP_GLOW] = lerp565(o->pal[FP_GLOW], kd.body0, t);
+  } else if (f->happy <= HAPPY_LO) {
+    const int k = 150 + (int)(f->happy * 70.0f / HAPPY_LO);
+    for (int k2 = 0; k2 < SPINE_N; k2++) o->pal[FP_DISC + k2] = dim565(o->pal[FP_DISC + k2], k);
+    for (int k2 = 0; k2 < 3; k2++) o->pal[FP_FIN + k2] = dim565(o->pal[FP_FIN + k2], k);
+    o->pal[FP_RIM] = dim565(o->pal[FP_RIM], k);
+    o->pal[FP_HI] = dim565(o->pal[FP_HI], k);
+    o->pal[FP_GLOW] = dim565(o->pal[FP_GLOW], k);
+  }
   if (f->flash > 0) {
     const int t = (int)(fminf(1.0f, f->flash) * 150.0f);
     for (int k = 0; k < SPINE_N; k++) o->pal[FP_DISC + k] = lerp565(o->pal[FP_DISC + k], COL_WHITE, t);
@@ -2070,9 +2179,11 @@ void game_fish_states() {
   for (int i = 0; i < MAX_FISH; i++) {
     const Fish &f = s_fish[i];
     if (!f.alive) continue;
-    Serial.printf("[fishst] %d %s len=%.0f ghost=%d hunger=%.0f happy=%.0f age=%.0f state=%d target=%d\n",
+    const float v = sqrtf(f.vx * f.vx + f.vy * f.vy);
+    Serial.printf("[fishst] %d %s len=%.0f ghost=%d hunger=%.0f happy=%.0f age=%.0f state=%d target=%d "
+                  "x=%.0f y=%.0f v=%.0f\n",
                   i, FISH_KINDS[f.kind].name, f.len, (int)f.ghost, f.hunger, f.happy, f.age,
-                  (int)f.state, (int)f.target);
+                  (int)f.state, (int)f.target, f.x, f.y, v);
   }
 }
 uint32_t game_fish_in_hud() { return s_fish_in_hud; }
