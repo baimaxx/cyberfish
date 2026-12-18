@@ -28,13 +28,14 @@ static const uint16_t S_ALERT[] = {440, 90, 0, 40, 440, 90, 0, 40, 440, 140};
 static const uint16_t S_BTN[] = {880, 24, 988, 24};
 static const uint16_t S_SHAKE[] = {200, 60, 160, 60, 220, 60, 180, 90};
 static const uint16_t S_BOOT[] = {392, 80, 523, 80, 659, 80, 784, 80, 988, 220};
-static const uint16_t S_WATER[] = {300, 90, 400, 90, 500, 90, 600, 90, 700, 160};
 // 欢乐颂第一句：E E F G | G F E D | C C D E | E. D D，一八分音符 170ms
 static const uint16_t S_ODE[] = {330, 170, 330, 170, 349, 170, 392, 170, 392, 170, 349, 170,
                                  330, 170, 294, 170, 262, 170, 262, 170, 294, 170, 330, 170,
                                  330, 255, 294, 85,  294, 340};
 
 // 事件配乐用 RTTTL 简谱写（诺基亚铃声记法）：d=默认时值 o=默认八度 b=速度，冒号后是音符
+// 超级玛丽开场：E E 停 E 停 C E 停 G，约 1.25 秒
+static const char R_MARIO[] = "mario:d=8,o=5,b=240:e,e,p,e,p,c,e,p,4g";
 // 超级玛丽死亡曲：C5 C#5 D5 三个短音，停顿后 B4 F5 F5 F5 E5 D5 C5 E4 E4 C4，约 3.3 秒
 static const char R_DIE[] =
     "die:d=32,o=4,b=355:c.5,p,c#.5,p,16d.5,p,2p,1p,8b.,p.,8f.5,p.,4p,"
@@ -70,7 +71,7 @@ static const char R_CODEX[] = "codex:d=8,o=4,b=300:c,e,g,c5,e5,g5,4c6,4p";
 static const Sfx SFX[SFX_COUNT] = {
     {S_ALERT, 10, nullptr},       {S_BTN, 4, nullptr},        {S_SHAKE, 8, nullptr},
     {nullptr, 0, R_DIE},          {nullptr, 0, R_LIFE},       {S_BOOT, 10, nullptr},
-    {S_WATER, 10, nullptr},       {nullptr, 0, R_COIN},       {S_ODE, 30, nullptr},
+    {nullptr, 0, R_MARIO},        {nullptr, 0, R_COIN},       {S_ODE, 30, nullptr},
     {nullptr, 0, R_TWINKLE},      {nullptr, 0, R_TIGER},      {nullptr, 0, R_ARP_UP},
     {nullptr, 0, R_ARP_DOWN},     {nullptr, 0, R_ENSEMBLE},   {nullptr, 0, R_KIND0},
     {nullptr, 0, R_KIND1},        {nullptr, 0, R_KIND2},      {nullptr, 0, R_KIND3},

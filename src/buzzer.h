@@ -29,7 +29,7 @@ enum {
   SFX_DIE,
   SFX_REVIVE,
   SFX_BOOT,
-  SFX_WATER,
+  SFX_MARIO,  // 开机注水：超级玛丽开场
   SFX_LEVEL,
   SFX_ODE,  // 欢乐颂开头，孵化新鱼时放
   SFX_TWINKLE,   // 吃食旋律彩蛋：小星星

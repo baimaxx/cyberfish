@@ -8,6 +8,8 @@ void game_build(Snapshot *s, bool skip_hud);  // 主循环每帧填一次快照�
 void game_wipe_save();        // 清空存档并重启，回到出厂状态
 void game_apply_mute();       // 把存下来的静音设置应用到蜂鸣器
 uint8_t game_brightness();    // 存下来的屏幕亮度（百分比）
+void game_toggle_screen();    // 关屏/亮屏（BOOT 键）
+bool game_screen_on();
 float game_tod();             // 一天里的时刻 0..1（调试用）
 float game_night();           // 夜色程度 0..1（调试用）
 void game_set_tod(float t);   // 跳到指定时刻（调试用）

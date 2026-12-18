@@ -394,7 +394,7 @@ void setup() {
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, I2C_FREQ);
   Wire.setTimeOut(50);
   if (!exio_init()) Serial.println("[exio] TCA9554 init failed");
-  pinMode(PIN_BTN_BOOT, INPUT_PULLUP);  // BOOT 键：按一下切换静音/出声
+  pinMode(PIN_BTN_BOOT, INPUT_PULLUP);  // BOOT 键：按一下关屏/亮屏
   buzzer_init();
 
   mem_log("boot");
@@ -590,7 +590,7 @@ void loop() {
   }
   if (borrowed) buzzer_bus_release();
 
-  // ---- BOOT 键：按一下切换静音/出声 ----
+  // ---- BOOT 键：按一下关屏/亮屏 ----
   {
     static bool s_boot_raw = false, s_boot_stable = false;
     static uint32_t s_boot_ms = 0;
@@ -601,10 +601,7 @@ void loop() {
       s_boot_ms = t;
     } else if (raw != s_boot_stable && t - s_boot_ms >= 20) {
       s_boot_stable = raw;
-      if (s_boot_stable) {
-        game_toggle_mute();
-        if (!buzzer_muted()) buzzer_sfx(SFX_BTN);  // 打开声音时响一声，确认生效
-      }
+      if (s_boot_stable) game_toggle_screen();
     }
   }
 
@@ -653,6 +650,10 @@ void loop() {
     else if (ch == 'g') print_block_profile();
     else if (ch == 'Z') render_selftest();  // 调试：自检向量拷贝/填充
     else if (ch == 'd') render_dbg_print();
+    else if (ch == 'o') {  // 调试：切换屏幕背光（和 BOOT 键同一入口）
+      game_toggle_screen();
+      Serial.printf("[screen] on=%d\n", game_screen_on() ? 1 : 0);
+    }
     else if (ch == 'M') {  // 调试：切换静音（屏幕上也有「声音」按钮）
       game_toggle_mute();
       Serial.printf("[buz] mute=%d\n", (int)buzzer_muted());
@@ -671,7 +672,7 @@ void loop() {
       row = (row + BIN_LINES) % SCR_H;  // 每次敲都换下一块
     }
     else if (ch == 'f') game_touch_down(240, 300);
-    else if (ch == 'w') game_touch_down(60, 620);   // 换水
+    else if (ch == 'w') game_touch_down(60, 620);   // 图鉴
     else if (ch == 'r') game_wipe_save();
     else if (ch == 's') game_shake(1.0f);
     else if (ch == 'l') game_touch_down(180, 620);  // 灯光
@@ -806,6 +807,7 @@ void loop() {
     lb.u("fish", (unsigned long)game_fish_alive());
     lb.u("food", (unsigned long)game_food_count());
     lb.u("coins", (unsigned long)game_coins());
+    lb.u("screen", game_screen_on() ? 1u : 0u);
     lb.u("happy_coin", (unsigned long)game_happy_coin());
     lb.u("alert_cnt", (unsigned long)game_alert_count());
     lb.u("melody", (unsigned long)game_melody_count());

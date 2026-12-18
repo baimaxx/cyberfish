@@ -605,7 +605,7 @@ static inline __attribute__((always_inline)) void IRAM_ATTR copy_pix_run(uint16_
 }
 
 // 常规行里光晕 = 外层淡光(gw px) + 内层亮光(2 px) 两段紧挨着，左右各一段连续像素。
-// 按起点奇偶和 gw（3/4/5）直接整字 OR 上去，省掉逐段找边界、循环和重复调用。
+// 按起点奇偶和 gw（2/3/4/5）直接整字 OR 上去，省掉逐段找边界、循环和重复调用。
 static void __attribute__((noinline)) IRAM_ATTR or_glow_fast(uint16_t *row, int xl, int xr, int gw,
                                                               uint16_t co, uint16_t ci) {
   const uint32_t co2 = (uint32_t)co | ((uint32_t)co << 16);
@@ -613,7 +613,10 @@ static void __attribute__((noinline)) IRAM_ATTR or_glow_fast(uint16_t *row, int 
   const uint32_t hco = (uint32_t)co << 16, hci = (uint32_t)ci << 16;
   const uint32_t co_ci = (uint32_t)co | hci, ci_co = (uint32_t)ci | hco;
   uint32_t *q = (uint32_t *)(row + (xl & ~1));
-  if (gw == 3) {
+  if (gw == 2) {
+    if (xl & 1) { q[0] |= hco; q[1] |= co_ci; q[2] |= hci; }
+    else { q[0] |= co2; q[1] |= ci2; }
+  } else if (gw == 3) {
     if (xl & 1) { q[0] |= hco; q[1] |= co2; q[2] |= ci2; }
     else { q[0] |= co2; q[1] |= co_ci; q[2] |= ci; }
   } else if (gw == 4) {
@@ -624,7 +627,10 @@ static void __attribute__((noinline)) IRAM_ATTR or_glow_fast(uint16_t *row, int 
     else { q[0] |= co2; q[1] |= co2; q[2] |= co_ci; q[3] |= ci; }
   }
   q = (uint32_t *)(row + (xr & ~1));
-  if (gw == 3) {
+  if (gw == 2) {
+    if (xr & 1) { q[0] |= hci; q[1] |= ci_co; q[2] |= co; }
+    else { q[0] |= ci2; q[1] |= co2; }
+  } else if (gw == 3) {
     if (xr & 1) { q[0] |= hci; q[1] |= ci_co; q[2] |= co2; }
     else { q[0] |= ci2; q[1] |= co2; q[2] |= co; }
   } else if (gw == 4) {

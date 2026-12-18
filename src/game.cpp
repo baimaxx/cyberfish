@@ -85,15 +85,13 @@ static const uint16_t COL_GOLD = rgb565(255, 208, 96);
 static const uint16_t COL_MSG = rgb565(232, 246, 255);
 static const uint16_t COL_BARBACK = rgb565(22, 30, 46);
 static const uint16_t COL_HUNGER = rgb565(255, 138, 72);
-static const uint16_t COL_WATER = rgb565(72, 200, 255);
 static const uint16_t COL_BTN = rgb565(18, 28, 44);
 static const uint16_t COL_BTN_HI = rgb565(44, 96, 138);
 static const uint16_t COL_PANEL = rgb565(10, 16, 28);
 static const uint16_t COL_HEART = rgb565(255, 96, 140);
 static const uint16_t COL_SPARK = rgb565(255, 240, 180);
-static const uint16_t COL_GLOW = rgb565(130, 225, 255);  // 鱼身内层亮光：偏青白的亮色
-static const uint16_t COL_GLOW_OUT = rgb565(44, 104, 144);  // 外层淡光：偏低饱和的青蓝，和外层拉开层次
-static const uint16_t MURK = rgb565(96, 88, 44);
+static const uint16_t COL_GLOW = rgb565(64, 154, 192);  // 鱼身内层柔光：压低的青蓝
+static const uint16_t COL_GLOW_OUT = rgb565(22, 62, 88);  // 外层淡光：更暗的青蓝
 
 struct Pal {
   uint16_t wtop, wbot, ray, surf, air, sand, hud;
@@ -267,9 +265,8 @@ static const FishKind FISH_KINDS[] = {
 };
 #define FISH_KIND_N ((int)(sizeof(FISH_KINDS) / sizeof(FISH_KINDS[0])))
 // ---- 数值平衡表：喂食 / 成长 / 饥饿 / 心情 / 金币 / 作息 ----
-// 饥饿与水质
+// 饥饿
 static const float HUNGER_DECAY = 0.008f;         // 吃饱到饿约 3.5 小时
-static const float WATER_DECAY = 0.003f;          // 满水到空约 9 小时
 // 心情
 static const float HAPPY_HI = 75.0f;              // 高心情阈值
 static const float HAPPY_LO = 30.0f;              // 低心情阈值
@@ -291,7 +288,6 @@ static const int FOOD_COIN = 1;                   // 每颗鱼食：金币 +
 // 金币：每 12 秒每条健康鱼 +1；高心情另按 HAPPY_COIN_WAIT 吐金币
 static const float COIN_TICK_SECS = 12.0f;
 static const float COIN_HUNGER_MIN = 35.0f;
-static const float COIN_WATER_MIN = 35.0f;
 // 音符时长（毫秒）
 static const int WATER_NOTE_MS = 140;
 static const int EAT_NOTE_MS = 110;
@@ -302,16 +298,14 @@ static const float REST_HUNGER_MUL = 0.15f;       // 休憩时饥饿衰减倍率
 static const float REST_HOLD_SECS = 86400.0f;     // 休憩保持到被触摸/喂食唤醒
 static const int REST_DIM = 205;                  // 休憩时发色压暗倍率（0..256）
 static const float ALERT_CHECK_SECS = 1.0f;
-static const float ALERT_WATER_LEVEL = 30.0f;
 static const float ALERT_HUNGRY_LEVEL = 25.0f;
-enum AlertState : uint8_t { ALERT_OK = 0, ALERT_HUNGRY, ALERT_WATER, ALERT_GHOST };
+enum AlertState : uint8_t { ALERT_OK = 0, ALERT_HUNGRY, ALERT_GHOST };
 // 旋律彩蛋 / 五声合奏
 static const int MELODY_COIN = 25;            // 首次发现一条旋律奖励
 static const int ENSEMBLE_COIN = 100;         // 五条鱼音高凑齐一组奖励
 static const float MELODY_HOLD_SECS = 1.6f;   // 彩蛋曲播放期间不让吃食单音打断
 static const float MELODY_GAP_SECS = 10.0f;   // 两音间隔太久不算同一段音序
 // 金币开销 / 图鉴收集
-static const int WATER_COST = 10;             // 换水
 static const int REVIVE_COST = 15;            // 复活幽灵鱼
 static const int HATCH_COST = 50;             // 随机孵化
 static const int CODEX_BUY_COST = 80;         // 解锁后指定鱼种
@@ -378,8 +372,6 @@ static float s_ang = 0;
 static float s_water_y = WATER_EMPTY;
 static float s_wave = 1.0f;
 static float s_ray_gain = 0;
-static float s_murk = 0;
-static float s_water = 100;
 static float s_tod = 0.2f;
 static int s_coins = 30;
 static int s_light = 0;  // 0 自动 1 白天 2 夜晚 3 霓虹
@@ -410,8 +402,7 @@ static uint32_t s_melody_mask = 0;        // 已发现旋律位图：bit0..3 旋
 static uint32_t s_fish_in_hud = 0;        // 鱼身伸进了 ISR 直接拷 HUD 缓存的那几行
 static int s_stage = 0;
 
-static const char *BTN_LABEL[4] = {"换水", "灯光", "孵化", "设置"};
-static const int BTN_COST[4] = {WATER_COST, 0, HATCH_COST, 0};
+static const char *BTN_LABEL[4] = {"图鉴", "灯光", "孵化", "设置"};
 static const char *LIGHT_LABEL[4] = {"自动", "白天", "夜晚", "霓虹"};
 
 // 定点正弦表（Q7，一圈 64 格）：水面波形每帧要算 480 次，查表比 sinf 便宜一个数量级
@@ -463,6 +454,7 @@ enum UiPanel : uint8_t { PANEL_NONE = 0, PANEL_SETTINGS, PANEL_CODEX };
 #define BRIGHT_MIN 10
 #define BRIGHT_MAX 100
 static uint8_t s_bright = 80;
+static bool s_screen_off = false;
 static bool s_mute = true;  // 默认静音，和出厂时一致
 static uint8_t s_panel = PANEL_NONE;
 static bool s_drag = false;  // 正在拖亮度滑块
@@ -504,7 +496,7 @@ static void bright_from_x(int x) {
   v = (v + 2) / 5 * 5;  // 取整到 5%
   if ((uint8_t)v != s_bright) {
     s_bright = (uint8_t)v;
-    display_set_backlight(s_bright);
+    if (!s_screen_off) display_set_backlight(s_bright);
   }
 }
 
@@ -556,7 +548,7 @@ struct SaveHdr {
 };
 struct SaveData {
   int32_t coins, light;  // light 打包了灯光/亮度/静音，见 ui_pack()
-  float water, tod;
+  float reserved, tod;  // reserved 占位保持旧版前缀布局
   FishSave f[MAX_FISH];
   uint32_t melody_mask;  // 已发现旋律位图
   uint32_t codex_mask;   // 已发现鱼种位图（bit8 = 集齐彩蛋）
@@ -564,13 +556,13 @@ struct SaveData {
 // 旧版前缀布局一致，读出时缺的字段补 0。
 struct SaveDataV3 {
   int32_t coins, light;
-  float water, tod;
+  float reserved, tod;
   FishSave f[MAX_FISH];
   uint32_t melody_mask;
 };
 struct SaveDataV2 {
   int32_t coins, light;
-  float water, tod;
+  float reserved, tod;
   FishSave f[MAX_FISH];
 };
 struct SaveRec {
@@ -647,7 +639,6 @@ static bool sv_write_record(const char *why) {
   r->hdr.seq = s_sv_seq + 1;
   r->d.coins = s_coins;
   r->d.light = ui_pack();
-  r->d.water = s_water;
   r->d.tod = s_tod;
   for (int i = 0; i < MAX_FISH; i++) {
     const Fish *f = &s_fish[i];
@@ -783,7 +774,6 @@ static bool load_game() {
   } else if (found_v1) {
     d.coins = best_v1.coins;
     d.light = best_v1.light;
-    d.water = best_v1.water;
     d.tod = best_v1.tod;
     memcpy(d.f, best_v1.f, sizeof(d.f));
     src_slot = best_v1_slot;
@@ -795,7 +785,7 @@ static bool load_game() {
     struct SaveNvs {
       uint32_t magic;
       int32_t coins, light;
-      float water, tod;
+      float reserved, tod;
       FishSave f[MAX_FISH];
     };
     SaveNvs old;
@@ -803,7 +793,6 @@ static bool load_game() {
     if (old.magic != SAVE_MAGIC) return false;
     d.coins = old.coins;
     d.light = old.light;
-    d.water = old.water;
     d.tod = old.tod;
     memcpy(d.f, old.f, sizeof(d.f));
     src = "nvs-migrate";
@@ -819,7 +808,6 @@ static bool load_game() {
     s_light = d.light < 0 || d.light > 3 ? 0 : d.light;
     load_ui();
   }
-  s_water = clampf(d.water, 0, 100);
   s_tod = d.tod - (int)d.tod;
   s_melody_mask = d.melody_mask;
   s_codex_mask = d.codex_mask;
@@ -1130,6 +1118,13 @@ void game_init() {
 void game_apply_mute() { buzzer_set_mute(s_mute); }
 
 uint8_t game_brightness() { return s_bright; }
+
+void game_toggle_screen() {
+  s_screen_off = !s_screen_off;
+  display_set_backlight(s_screen_off ? 0 : s_bright);
+}
+
+bool game_screen_on() { return !s_screen_off; }
 
 void game_toggle_mute() {
   s_mute = !s_mute;
@@ -1462,10 +1457,10 @@ static int codex_card_at(int x, int y) {
 static void do_button(int id) {
   s_btn_flash[id] = 0.28f;
   buzzer_sfx(SFX_BTN);
-  if (id == 3) {  // 设置：展开/收起覆盖面板（设置/图鉴都从这里收）
+  if (id == 0) {  // 图鉴：展开/收起
     s_drag = false;
     s_card_t = 0;
-    s_panel = s_panel == PANEL_NONE ? PANEL_SETTINGS : PANEL_NONE;
+    s_panel = s_panel == PANEL_CODEX ? PANEL_NONE : PANEL_CODEX;
     return;
   }
   if (id == 1) {
@@ -1477,18 +1472,9 @@ static void do_button(int id) {
     hatch_species(esp_random() % FISH_KIND_N);
     return;
   }
-  if (s_coins < BTN_COST[id]) {
-    say("金币不足", 2.0f);
-    buzzer_sfx(SFX_ALERT);
-    return;
-  }
-  s_coins -= BTN_COST[id];
-  s_water = 100;
-  s_wave = 3.0f;
-  say("水已换好", 2.5f);
-  buzzer_sfx(SFX_WATER);
-  for (int k = 0; k < 12; k++) bubble_add(rnd(30, 450), rnd(300, 520), 1 + esp_random() % 3);
-  game_save_request();
+  s_drag = false;
+  s_card_t = 0;
+  s_panel = s_panel == PANEL_SETTINGS ? PANEL_NONE : PANEL_SETTINGS;
 }
 
 // 任何触摸/晃动都算有人打扰：立刻醒来并重新计休憩倒计时
@@ -1673,7 +1659,6 @@ void game_shake(float strength) {
     s_fish[i].scare = 0.5f;
   }
   for (int k = 0; k < 10; k++) bubble_add(rnd(30, 450), rnd(300, 520), 1 + esp_random() % 3);
-  s_water -= 1.5f;
   game_save_request();
 }
 
@@ -1758,7 +1743,7 @@ static void update_fish(float dt, float night) {
     if (f->rest_t > 0) f->rest_t -= dt;
     if (!f->ghost && s_idle_t >= REST_IDLE_SECS && f->rest_t <= 0) f->rest_t = REST_HOLD_SECS;
 
-    float hd = HUNGER_DECAY * (s_water < 20 ? 2.0f : 1.0f);
+    float hd = HUNGER_DECAY;
     if (f->rest_t > 0 && !f->ghost) hd *= REST_HUNGER_MUL;
     f->hunger -= dt * hd;
     if (f->hunger < 0) f->hunger = 0;
@@ -2003,10 +1988,7 @@ static void update_world(float dt) {
       f->x += sinf(f->ph) * 0.35f;
     } else {
       f->rest += dt;
-      if (f->rest > 20.0f) {
-        f->alive = 0;
-        s_water -= 3.0f;
-      }
+      if (f->rest > 20.0f) f->alive = 0;
     }
   }
   for (int i = 0; i < MAX_PART; i++) {
@@ -2034,7 +2016,7 @@ static void update_world(float dt) {
   }
 }
 
-// 警报只在状态切换时响一次：进入饿/水脏/幽灵才提示并响铃，持续期间保持安静；
+// 警报只在状态切换时响一次：进入饿/幽灵才提示并响铃，持续期间保持安静；
 // 状态恢复正常后再次出现才算新一轮切换
 static void update_alerts() {
   bool ghost = false;
@@ -2047,17 +2029,12 @@ static void update_alerts() {
   }
   uint8_t st = ALERT_OK;
   if (ghost) st = ALERT_GHOST;
-  else if (s_water < ALERT_WATER_LEVEL) st = ALERT_WATER;
   else if (hungry) st = ALERT_HUNGRY;
   if (st == s_alert_state) return;
   s_alert_state = st;
   if (st == ALERT_GHOST) {
     s_alert_cnt++;
     say("变成幽灵", 3.0f);  // 变幽灵那一刻已经播过 SFX_DIE，这里不再叠警报音
-  } else if (st == ALERT_WATER) {
-    s_alert_cnt++;
-    say("水该换了", 3.0f);
-    buzzer_sfx(SFX_ALERT);
   } else if (st == ALERT_HUNGRY) {
     s_alert_cnt++;
     say("鱼饿了", 3.0f);
@@ -2068,17 +2045,13 @@ static void update_alerts() {
 static void update_stats(float dt) {
   if (s_finger || s_drag) s_idle_t = 0;
   else s_idle_t += dt;
-  s_water -= dt * WATER_DECAY;
-  if (s_water < 0) s_water = 0;
-  const float m = (100.0f - s_water) / 100.0f;
-  s_murk = m * m;
 
   s_coin_t += dt;
   if (s_coin_t > COIN_TICK_SECS) {
     s_coin_t = 0;
     for (int i = 0; i < MAX_FISH; i++) {
       const Fish *f = &s_fish[i];
-      if (f->alive && !f->ghost && f->hunger > COIN_HUNGER_MIN && s_water > COIN_WATER_MIN) s_coins++;
+      if (f->alive && !f->ghost && f->hunger > COIN_HUNGER_MIN) s_coins++;
     }
   }
 
@@ -2111,7 +2084,7 @@ void game_update(float dt) {
   } else if (s_stage == 1 && s_boot > 1.3f) {
     s_stage = 2;
     say("正在注水", 2.2f);
-    buzzer_sfx(SFX_WATER);
+    buzzer_sfx(SFX_MARIO);
   } else if (s_stage == 2 && s_boot > 3.5f) {
     s_stage = 3;
     s_live = true;
@@ -2284,9 +2257,9 @@ static void build_plant(Snapshot *s, int i, float wave) {
     o->cbody = hsv565(p->hue, 0.72f, 0.72f);
     o->crim = hsv565(p->hue, 0.5f, 1.0f);
     o->chi = hsv565(p->hue, 0.3f, 1.0f);
-    o->glow = p->kind == 2 ? 4 : 3;  // 珊瑚大一圈，海草 3px
-    o->cglow = lerp565(o->cbody, COL_WHITE, 130);
-    o->cglow_out = dim565(lerp565(o->cbody, COL_WHITE, 60), 170);
+    o->glow = p->kind == 2 ? 3 : 2;  // 珊瑚大一圈，海草 2px
+    o->cglow = lerp565(o->cbody, COL_WHITE, 70);
+    o->cglow_out = dim565(lerp565(o->cbody, COL_WHITE, 24), 140);
   }
   if (y0 < (int)s_water_y + 6) y0 = (int)s_water_y + 6;  // 注水时只画泡在水里的部分
   if (y0 > y1) return;
@@ -2392,7 +2365,7 @@ static void build_fish(Snapshot *s, Fish *f) {
   }
   // 描边跟着体长走：9px 的鱼半径才 1px，描边会把整个身体吃光，所以不描
   o->rim = L < 16.0f ? 0 : (L < 50.0f ? 1 : (L < 110.0f ? 2 : 3));
-  o->glow = (uint8_t)(L < 24.0f ? 0 : (f->depth > 0.55f ? 5 : (f->depth > 0.35f ? 3 : 0)));
+  o->glow = (uint8_t)(L < 24.0f ? 0 : (f->depth > 0.55f ? 3 : (f->depth > 0.35f ? 2 : 0)));
   o->nfin = 3;
   o->ghost = f->ghost;
 
@@ -2522,14 +2495,13 @@ void game_build(Snapshot *s, bool skip_hud) {
   const Pal &p = s_pal;
 
   // ---- 水色 ----
-  // 渐变只跟调色板和浑浊度有关，而浑浊度是按秒级慢慢变的：
+  // 渐变只跟调色板有关，调色板秒级才变一次：
   // 没必要每帧重算 640 行，把 ISR 的活儿（读同一片内存）挤掉。
   // 表算一次存静态数组，每帧整块拷进当前快照——只在签名变化时写 s->rowcol 的话，
   // 另一块快照会永远停在旧颜色上，两块缓冲一帧新一帧旧地交替，就是闪屏。
   static uint16_t s_rowcol_tab[SCR_H];
   const uint32_t rsig = (uint32_t)p.hud |
-                        (((uint32_t)p.wtop << 16) ^ ((uint32_t)p.wbot << 16) ^
-                         ((uint32_t)(s_murk * 200.0f) * 2654435761u));
+                        (((uint32_t)p.wtop << 16) ^ ((uint32_t)p.wbot << 16));
   if (rsig != s_rowcol_sig) {
     s_rowcol_sig = rsig;
     for (int y = 0; y < SCR_H; y++) {
@@ -2540,7 +2512,6 @@ void game_build(Snapshot *s, bool skip_hud) {
         int t = ((y - TANK_Y0) * 256) / (SAND_Y0 - TANK_Y0);
         t = t < 0 ? 0 : (t > 256 ? 256 : t);
         c = lerp565(p.wtop, p.wbot, t);
-        if (s_murk > 0.01f) c = lerp565(c, MURK, (int)(s_murk * 120.0f));
       }
       s_rowcol_tab[y] = c;
     }
@@ -2595,7 +2566,7 @@ void game_build(Snapshot *s, bool skip_hud) {
   }
   s->surfcol = p.surf;
   s->aircol = p.air;
-  s->sandcol = lerp565(p.sand, MURK, (int)(s_murk * 80.0f));
+  s->sandcol = p.sand;
 
   // ---- 光柱 ----
   for (int i = 0; i < MAX_RAYS; i++) {
@@ -2776,7 +2747,6 @@ void game_build(Snapshot *s, bool skip_hud) {
   if (cnt) hunger /= cnt;
 
   bar_put(s, 62, 12, 100, 14, hunger, COL_HUNGER, COL_BARBACK);
-  bar_put(s, 232, 12, 100, 14, (int)s_water, COL_WATER, COL_BARBACK);
   // 底栏同理：按钮原来在 y=602..633，跨在 608 这条线上（上面实时、下面缓存），
   // 点一下按钮高亮，上半截先亮下半截后亮。挪到 609..639，全落在缓存的两块里。
   for (int i = 0; i < 4; i++)
@@ -2784,7 +2754,6 @@ void game_build(Snapshot *s, bool skip_hud) {
 
   char buf[32];
   text_put(s, 10, 2, COL_LABEL, 1, "饥饿", false);
-  text_put(s, 176, 2, COL_LABEL, 1, "水质", false);
   text_put(s, 336, 2, COL_LABEL, 1, "金币", false);
   snprintf(buf, sizeof(buf), "%d", s_coins);
   text_put(s, 384, 2, COL_GOLD, 1, buf, false);
@@ -2834,8 +2803,6 @@ void game_build(Snapshot *s, bool skip_hud) {
   // 上面那截 8Hz、下面那截实时，字被劈成两半，点一下出条消息就闪。
   // 所以第二行压到 y=21，整个字格落在 21..47，全在缓存里。
   text_put(s, 240, 21, COL_MSG, 1, s_msg_t > 0 ? s_msg : "", true);
-  snprintf(buf, sizeof(buf), "养鱼 %d 条", cnt);
-  text_put(s, 10, 21, COL_DIM, 1, buf, false);
   text_put(s, 448, 21, COL_DIM, 1, LIGHT_LABEL[s_light], true);
   for (int i = 0; i < 2; i++) text_put(s, 0, 0, 0, 1, "", false);
 }

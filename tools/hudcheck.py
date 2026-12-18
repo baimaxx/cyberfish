@@ -1,11 +1,11 @@
-# 一边触发各种操作（换水/灯光/设置/摇晃/喂食）一边抓帧，检查顶部 HUD 条带有没有某一行内容突然没了。
+# 一边触发各种操作（图鉴/灯光/设置/摇晃/喂食）一边抓帧，检查顶部 HUD 条带有没有某一行内容突然没了。
 # 用法: python tools/hudcheck.py [每种操作抓几帧] [COM4]
 import sys
 import time
 import numpy as np
 import serial
 
-CMDS = [("idle", b""), ("换水", b"w"), ("灯光", b"l"), ("设置", b"B"), ("摇晃", b"s"), ("喂食", b"f")]
+CMDS = [("idle", b""), ("图鉴", b"w"), ("灯光", b"l"), ("设置", b"B"), ("摇晃", b"s"), ("喂食", b"f")]
 
 
 def grab(s):
