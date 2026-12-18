@@ -17,6 +17,10 @@
 extern "C" void fast_copy_iram(void *dst, const void *src, int nbytes);
 extern "C" void fast_fill_iram(uint16_t *dst, uint16_t color, int px);
 
+// ISR 只读表必须住 DRAM：写 NVS 时 flash cache 被关，ISR 读 .rodata 会卡死。
+// 用 section 属性把 const 表钉在 DRAM，不再靠“去掉 const 让它变成 .data”这种隐式约定。
+#define ISR_DRAM_TABLE __attribute__((section(".dram1.data")))
+
 #define RAY_BANDS 3
 
 // ---------------- 内部 RAM 数据 ----------------
@@ -455,7 +459,7 @@ int render_bake_fish(Snapshot *s, FishSnap *o) {
       if (y >= fy0[k] && y <= fy1[k]) paint_tri(y, o->fin[k], o->fin_dx[k], o->pal[FP_FIN + k]);
 
     const int bx0 = rb0[r], bx1 = rb1[r];
-    uint32_t hdr = 0;
+    int gx0 = 0, gwl = 0, gx1 = 0, gwr = 0;
     if (bx0 <= bx1) {
       // 光晕段先算好放行头里，ISR 先加亮它再盖不透明鱼身（和从前的段顺序一致）
       if (o->glow && rg0[r] <= rg1[r]) {
@@ -463,10 +467,10 @@ int render_bake_fish(Snapshot *s, FishSnap *o) {
         const int lx1 = bx0 - 1 > SCR_W - 1 ? SCR_W - 1 : bx0 - 1;
         const int rx0 = bx1 + 1 < 0 ? 0 : bx1 + 1;
         const int rx1 = rg1[r] > SCR_W - 1 ? SCR_W - 1 : rg1[r];
-        const int wl = lx1 >= lx0 ? lx1 - lx0 + 1 : 0;
-        const int wr = rx1 >= rx0 ? rx1 - rx0 + 1 : 0;
-        hdr = (uint32_t)(lx0 & 0x1FF) | ((uint32_t)wl << 9) | ((uint32_t)(rx0 & 0x1FF) << 13) |
-              ((uint32_t)wr << 22);
+        gx0 = lx0;
+        gwl = lx1 >= lx0 ? lx1 - lx0 + 1 : 0;
+        gx1 = rx0;
+        gwr = rx1 >= rx0 ? rx1 - rx0 + 1 : 0;
       }
       // 先把整条轮廓铺成描边色，再逐节填内部：相邻圆盘互相盖住对方的描边，
       // 只剩最外一圈是描边。逐节各画各的描边会把鱼画成一串圆环。
@@ -540,11 +544,11 @@ int render_bake_fish(Snapshot *s, FishSnap *o) {
     o->row_off[r] = (uint16_t)total;
     if ((uint32_t)nr > s_bake_peak) s_bake_peak = (uint32_t)nr;
     uint32_t *dst = &s->fpool[total];
-    dst[0] = hdr | ((uint32_t)nr << 26);
+    dst[0] = pack_frow(gx0, gwl, gx1, gwr, nr);
     int dw = 1;
     for (int k = 0; k < nr; k++) {
       const int a = rx0[k], w = rw[k];
-      dst[dw++] = (uint32_t)a | ((uint32_t)w << 9) | (k == nr - 1 ? 1u << 18 : 0);
+      dst[dw++] = pack_fblk(a, w, k == nr - 1 ? 1 : 0);
       for (int t = 0; t < w; t += 2) {
         uint32_t v = s_brow[a + t];
         if (t + 1 < w) v |= (uint32_t)s_brow[a + t + 1] << 16;
@@ -735,10 +739,9 @@ int render_bake_plant(PlantSnap *o, const int16_t *sx, const int16_t *sy, const 
         if (b > SCR_W - 1) b = SCR_W - 1;
         if (b >= bx1 + 1) rw = b - bx1;
       }
-      const uint32_t rl = rx0 >= 0 && rx0 < SCR_W ? 1u : 0u;
-      const uint32_t rr = rx1 >= 0 && rx1 < SCR_W ? 1u : 0u;
-      v = (uint32_t)bx0 | ((uint32_t)bw << 9) | ((uint32_t)rel << 15) | ((uint32_t)hw << 19) |
-          ((uint32_t)lw << 25) | ((uint32_t)rw << 27) | (rl << 29) | (rr << 30);
+      const int rl = rx0 >= 0 && rx0 < SCR_W ? 1 : 0;
+      const int rr = rx1 >= 0 && rx1 < SCR_W ? 1 : 0;
+      v = pack_prow(bx0, bw, rel, hw, lw, rw, rl, rr);
     }
     o->row[r] = v;
   }
@@ -813,9 +816,7 @@ static void __attribute__((noinline)) IRAM_ATTR ripple_row(uint16_t *row, int y,
 }
 
 // 爱心 6 行点阵（7 列，最高位在左）里的连续亮段 [起, 止]；每行最多两段，0xFF 结束。
-// 只读 static 会进 flash（.rodata），写 NVS 时 flash cache 被关，ISR 读它就会卡住；
-// 非 const 让它留在 DRAM。
-static uint8_t HEART_RUNS[6][2][2] = {
+static const uint8_t HEART_RUNS[6][2][2] ISR_DRAM_TABLE = {
     {{1, 2}, {4, 5}},  // 0x36
     {{0, 6}, {0xFF, 0}},
     {{0, 6}, {0xFF, 0}},
@@ -978,7 +979,7 @@ static void IRAM_ATTR build_block(const Snapshot *s, int y) {
   s_yref = y0;
 
   // 沙底的光斑参考行：底色是沙、光柱指数也用 >>6。跨 SAND_Y0 的块里沙丘原语靠它取色
-  if (y0 < s_sand_full_y && y0 + BB_LINES > SAND_Y0)
+  if (y0 < s_sand_full_y && y0 + BIN_LINES > SAND_Y0)
     fill_bg_rows(s, s->sandcol, s->gain_blk[blk], 6, s_sbg[0], s_sbg[1]);
 }
 

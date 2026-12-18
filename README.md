@@ -79,7 +79,7 @@ pio run -t upload
 | `R` | 把活着的鱼的品种全部重新随机 |
 | `i` / `I` / `J` | 抓帧：单帧 / 挂钩抓连续 4 帧 / 传回来 |
 
-`tools/` 里是配套的 Python 脚本（抓帧、帧间差分、压力测试），用系统 Python 跑，依赖 `pyserial` 和 `Pillow`。
+`tools/` 里是配套的 Python 脚本（抓帧、帧间差分、压力测试），用系统 Python 跑，依赖 `pyserial` 和 `Pillow`。一键回归：`python tools/regress.py --port COM4`，依次跑功能全套、底部压测、连点探测和抓帧结构检查，退出码 0 表示全过。
 
 ## 已知问题
 

@@ -4,6 +4,7 @@
 #include <esp_flash.h>
 #include <esp_heap_caps.h>
 #include <math.h>
+#include <stdio.h>
 #include <xtensa/core-macros.h>
 
 #include "board.h"
@@ -99,7 +100,7 @@ bool IRAM_ATTR render_bounce(void *buf, int pos_px, int len_bytes) {
   const uint32_t t0 = xthal_get_ccount();
   // 帧头 4 块不测：驱动会在帧首把下一帧的缓冲先要过来，跨过垂直消隐（1679us），
   // 这个假象会把 s_lat_max 顶到天花板，真实的几百微秒延迟就被它盖住了。
-  if (pos_px >= 4 * BB_LINES * SCR_W && s_prev_t0 && s_budget_cc) {
+  if (pos_px >= 4 * BOUNCE_LINES * SCR_W && s_prev_t0 && s_budget_cc) {
     const uint32_t late = (t0 - s_prev_t0) - s_budget_cc;
     if ((int32_t)late > (int32_t)s_lat_max) {
       s_lat_max = late;
@@ -168,7 +169,7 @@ bool IRAM_ATTR render_bounce(void *buf, int pos_px, int len_bytes) {
     }
     s_fsum += sum;
     s_fcnt += (uint32_t)((px_len + 7) / 8);
-    const int b = (pos_px / SCR_W) / BB_LINES;
+    const int b = (pos_px / SCR_W) / BIN_LINES;
     if (b < NBLOCKS) s_blk_sum[b] += sum;
   }
 
@@ -206,7 +207,7 @@ bool IRAM_ATTR render_bounce(void *buf, int pos_px, int len_bytes) {
   s_px_sum += px_len;
   if (used > s_max_cc) s_max_cc = used;
   if (used > s_budget_cc) s_over++;
-  const int blk = (pos_px / SCR_W) / BB_LINES;
+  const int blk = (pos_px / SCR_W) / BIN_LINES;
   if (blk < NBLOCKS) {
     s_blk_cc[blk] += used;
     s_blk_n[blk]++;
@@ -353,11 +354,11 @@ static void print_block_profile() {
 
   Serial.setTxTimeoutMs(300);
   const float budget = dma_budget_us();
-  Serial.printf("[blk] frames=%lu  n=%d  (DMA 窗口 %.0fus)\n", (unsigned long)df, n, budget);
+  Serial.printf("[blk] frames=%lu n=%d budget=%.0f\n", (unsigned long)df, n, budget);
   for (int i = 0; i < n && i < WORST_N; i++)
-    Serial.printf("[blk] y=%3d  %4.0fus  %5.2f cyc/px  over=%lu/%lu%s\n", items[i].b * BB_LINES,
+    Serial.printf("[blk] y=%d us=%.0f cyc=%.2f over=%lu n=%lu%s\n", items[i].b * BIN_LINES,
                   items[i].us, items[i].cyc, (unsigned long)items[i].over,
-                  (unsigned long)items[i].cb, items[i].us > budget * 0.85f ? "  <<<" : "");
+                  (unsigned long)items[i].cb, items[i].us > budget * 0.85f ? " <<<" : "");
   Serial.setTxTimeoutMs(0);
 }
 
@@ -434,6 +435,24 @@ void setup() {
   game_apply_mute();
   display_backlight_fade_in(game_brightness(), 12, 20);
 }
+
+// 诊断输出协议：`[tag] key=value key=value ...`，tools/regress.py 按 key 名解析，key 名冻结。
+// 每个字段一行自描述，新增字段只加一行，不用再维护超长 printf 的格式串和参数顺序。
+// 缓冲区静态（只在主循环用，ISR 不碰），不占循环栈。
+struct Diag {
+  static char s_buf[1024];
+  int n;
+  explicit Diag(const char *tag) { n = snprintf(s_buf, sizeof(s_buf), "[%s]", tag); }
+  void u(const char *k, unsigned long v) {
+    if (n < (int)sizeof(s_buf) - 24) n += snprintf(s_buf + n, sizeof(s_buf) - n, " %s=%lu", k, v);
+  }
+  void f(const char *k, float v, int prec) {
+    if (n < (int)sizeof(s_buf) - 32)
+      n += snprintf(s_buf + n, sizeof(s_buf) - n, " %s=%.*f", k, prec, (double)v);
+  }
+  void emit() { Serial.println(s_buf); }
+};
+char Diag::s_buf[1024];
 
 void loop() {
   {  // 主循环两次进来的间隔（自己量，不受串口打印阻塞影响）
@@ -620,16 +639,16 @@ void loop() {
     }
     else if (ch == 't') { s_trace_n = 0; s_trace_on = false; s_trace_arm = true; }
     else if (ch == 'b') {
-      static uint16_t *tb = (uint16_t *)heap_caps_malloc(SCR_W * BB_LINES * 2, MALLOC_CAP_INTERNAL);
+      static uint16_t *tb = (uint16_t *)heap_caps_malloc(SCR_W * BIN_LINES * 2, MALLOC_CAP_INTERNAL);
       static int row = 528;
       s_hold = true;
       delay(60);
       const uint32_t a = xthal_get_ccount();
-      for (int k = 0; k < 20; k++) render_rows(tb, row, BB_LINES);
+      for (int k = 0; k < 20; k++) render_rows(tb, row, BIN_LINES);
       const uint32_t c = xthal_get_ccount() - a;
       s_hold = false;
-      Serial.printf("[t] rows%d-%d x20: %.0f us each\n", row, row + BB_LINES - 1, c / 240.0f / 20.0f);
-      row = (row + BB_LINES) % SCR_H;  // 每次敲都换下一块
+      Serial.printf("[t] rows%d-%d x20: %.0f us each\n", row, row + BIN_LINES - 1, c / 240.0f / 20.0f);
+      row = (row + BIN_LINES) % SCR_H;  // 每次敲都换下一块
     }
     else if (ch == 'f') game_touch_down(240, 300);
     else if (ch == 'w') game_touch_down(60, 620);   // 换水
@@ -699,25 +718,44 @@ void loop() {
     float secs = (ms - last_ms) * 1e-3f;
     if (secs < 0.2f) secs = 0.2f;
     Serial.setTxTimeoutMs(100);
-    Serial.printf("[lb] t=%lu %.1f fps  isr=%.2f cyc/px  cpf=%.0fus  max=%luus  lat=%luus@%ld>%ld  blk0=%luus  over=%lu  miss=%lu  bad=%lu  fish=%d  heap=%u  ovf=%lu  fpool=%lu/%d  hudrace=%lu hudempty=%lu hudms=%luus  fishskip=%lu/%lu fishband=%lu fishhud=%lu sideflip=%lu straddle=%lu loopavg=%luus loopmax=%luus pollavg=%luus pollmax=%luus period=%luus fishhole=%lu rowblk=%lu/%d  tod=%.3f night=%.2f\n",
-                  (unsigned long)ms, (f - last_frame) / secs, cyc, (f > last_frame) ? (float)(cc - last_cc) / 240.0f / (float)(f - last_frame) : 0.0f,
-                  (unsigned long)(s_max_cc / 240), (unsigned long)(s_lat_max / 240),
-                  (long)s_lat_px[0], (long)s_lat_px[1], (unsigned long)(s_blk0_gap_max / 240),
-                  (unsigned long)(s_over - last_over),
-                  (unsigned long)(mi - last_miss), (unsigned long)(bf - last_bad), game_fish_alive(),
-                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                  (unsigned long)render_bin_overflow(), (unsigned long)render_fpool_peak(), FISH_POOL_WORDS,
-                  (unsigned long)render_hud_race(), (unsigned long)render_hud_empty(),
-                  (unsigned long)render_hud_rebuild_max(),
-                  (unsigned long)render_fish_skip_rows(), (unsigned long)render_fish_skip_pool(),
-                  (unsigned long)game_fish_band_missing(),
-                  (unsigned long)game_fish_in_hud(), (unsigned long)game_side_flip(), (unsigned long)game_hud_straddle(),
-                  (unsigned long)(s_loop_n ? (uint32_t)(s_loop_cc / s_loop_n / 240) : 0), (unsigned long)(s_loop_max / 240),
-                  (unsigned long)(s_poll_n ? (uint32_t)(s_poll_cc / s_poll_n / 240) : 0), (unsigned long)(s_poll_max / 240),
-                  (unsigned long)(s_period_n ? s_period_sum / s_period_n : 0),
-                  (unsigned long)render_fish_hole(),
-                  (unsigned long)render_bake_peak(), 15,
-                  game_tod(), game_night());
+    Diag lb("lb");
+    lb.u("t", (unsigned long)ms);
+    lb.f("fps", (f - last_frame) / secs, 1);
+    lb.f("isr", cyc, 2);
+    lb.f("cpf", (f > last_frame) ? (float)(cc - last_cc) / 240.0f / (float)(f - last_frame) : 0.0f, 1);
+    lb.u("max", (unsigned long)(s_max_cc / 240));
+    lb.u("lat", (unsigned long)(s_lat_max / 240));
+    lb.u("lat_px0", (unsigned long)s_lat_px[0]);
+    lb.u("lat_px1", (unsigned long)s_lat_px[1]);
+    lb.u("blk0", (unsigned long)(s_blk0_gap_max / 240));
+    lb.u("over", (unsigned long)(s_over - last_over));
+    lb.u("miss", (unsigned long)(mi - last_miss));
+    lb.u("bad", (unsigned long)(bf - last_bad));
+    lb.u("fish", (unsigned long)game_fish_alive());
+    lb.u("heap", (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    lb.u("ovf", (unsigned long)render_bin_overflow());
+    lb.u("fpool", (unsigned long)render_fpool_peak());
+    lb.u("fpool_cap", FISH_POOL_WORDS);
+    lb.u("hudrace", (unsigned long)render_hud_race());
+    lb.u("hudempty", (unsigned long)render_hud_empty());
+    lb.u("hudms", (unsigned long)render_hud_rebuild_max());
+    lb.u("fishskip", (unsigned long)render_fish_skip_rows());
+    lb.u("fishskip_pool", (unsigned long)render_fish_skip_pool());
+    lb.u("fishband", (unsigned long)game_fish_band_missing());
+    lb.u("fishhud", (unsigned long)game_fish_in_hud());
+    lb.u("sideflip", (unsigned long)game_side_flip());
+    lb.u("straddle", (unsigned long)game_hud_straddle());
+    lb.u("loopavg", (unsigned long)(s_loop_n ? (uint32_t)(s_loop_cc / s_loop_n / 240) : 0));
+    lb.u("loopmax", (unsigned long)(s_loop_max / 240));
+    lb.u("pollavg", (unsigned long)(s_poll_n ? (uint32_t)(s_poll_cc / s_poll_n / 240) : 0));
+    lb.u("pollmax", (unsigned long)(s_poll_max / 240));
+    lb.u("period", (unsigned long)(s_period_n ? s_period_sum / s_period_n : 0));
+    lb.u("fishhole", (unsigned long)render_fish_hole());
+    lb.u("rowblk", (unsigned long)render_bake_peak());
+    lb.u("rowblk_cap", 15);
+    lb.f("tod", game_tod(), 3);
+    lb.f("night", game_night(), 2);
+    lb.emit();
     Serial.printf("[lb2] loops=%.0f/s\n", (s_loops - last_loops) / secs);
     {
       uint32_t gp[10], rp[20];
@@ -726,22 +764,36 @@ void loop() {
       const uint32_t nn = s_loop_n ? s_loop_n : 1;
       uint32_t bk[4];
       game_bake_stat(bk, true);
-      Serial.printf("[pf] n=%lu upd=%lu pub=%lu | build=%lu hudrb=%lu | gf=%lu gw=%lu gs=%lu gsv=%lu gtot=%lu bf=%lu bp=%lu bakecall=%lu fgeo=%lu fcol=%lu | r: blk=%lu bgb=%lu row=%lu surf=%lu hud=%lu tot=%lu fprep=%lu frow=%lu ftail=%lu | bk: rows=%lu gh=%lu gl=%lu w=%lu\n",
-                    (unsigned long)nn,
-                    (unsigned long)(s_loop_upd_cc / nn / 240), (unsigned long)(s_loop_pub_cc / nn / 240),
-                    (unsigned long)(s_prof_build / nn / 240), (unsigned long)(s_prof_hudrb / nn / 240),
-                    (unsigned long)(gp[0] / nn / 240), (unsigned long)(gp[1] / nn / 240),
-                    (unsigned long)(gp[2] / nn / 240), (unsigned long)(gp[3] / nn / 240),
-                    (unsigned long)(gp[4] / nn / 240), (unsigned long)(gp[5] / nn / 240),
-                    (unsigned long)(gp[6] / nn / 240), (unsigned long)(gp[7] / nn / 240),
-                    (unsigned long)(gp[8] / nn / 240), (unsigned long)(gp[9] / nn / 240),
-                    (unsigned long)(rp[0] / nn / 240), (unsigned long)(rp[1] / nn / 240),
-                    (unsigned long)(rp[2] / nn / 240), (unsigned long)(rp[3] / nn / 240),
-                    (unsigned long)(rp[15] / nn / 240), (unsigned long)(rp[14] / nn / 240),
-                    (unsigned long)(rp[16] / nn / 240), (unsigned long)(rp[17] / nn / 240),
-                    (unsigned long)(rp[18] / nn / 240),
-                    (unsigned long)(bk[0] / nn), (unsigned long)(bk[1] / nn),
-                    (unsigned long)(bk[2] / nn), (unsigned long)(bk[3] / nn));
+      Diag pf("pf");
+      pf.u("n", nn);
+      pf.u("upd", (unsigned long)(s_loop_upd_cc / nn / 240));
+      pf.u("pub", (unsigned long)(s_loop_pub_cc / nn / 240));
+      pf.u("build", (unsigned long)(s_prof_build / nn / 240));
+      pf.u("hudrb", (unsigned long)(s_prof_hudrb / nn / 240));
+      pf.u("gf", (unsigned long)(gp[0] / nn / 240));
+      pf.u("gw", (unsigned long)(gp[1] / nn / 240));
+      pf.u("gs", (unsigned long)(gp[2] / nn / 240));
+      pf.u("gsv", (unsigned long)(gp[3] / nn / 240));
+      pf.u("gtot", (unsigned long)(gp[4] / nn / 240));
+      pf.u("bf", (unsigned long)(gp[5] / nn / 240));
+      pf.u("bp", (unsigned long)(gp[6] / nn / 240));
+      pf.u("bakecall", (unsigned long)(gp[7] / nn / 240));
+      pf.u("fgeo", (unsigned long)(gp[8] / nn / 240));
+      pf.u("fcol", (unsigned long)(gp[9] / nn / 240));
+      pf.u("blk", (unsigned long)(rp[0] / nn / 240));
+      pf.u("bgb", (unsigned long)(rp[1] / nn / 240));
+      pf.u("row", (unsigned long)(rp[2] / nn / 240));
+      pf.u("surf", (unsigned long)(rp[3] / nn / 240));
+      pf.u("hud", (unsigned long)(rp[15] / nn / 240));
+      pf.u("tot", (unsigned long)(rp[14] / nn / 240));
+      pf.u("fprep", (unsigned long)(rp[16] / nn / 240));
+      pf.u("frow", (unsigned long)(rp[17] / nn / 240));
+      pf.u("ftail", (unsigned long)(rp[18] / nn / 240));
+      pf.u("rows", (unsigned long)(bk[0] / nn));
+      pf.u("gh", (unsigned long)(bk[1] / nn));
+      pf.u("gl", (unsigned long)(bk[2] / nn));
+      pf.u("w", (unsigned long)(bk[3] / nn));
+      pf.emit();
       s_prof_build = 0;
       s_prof_hudrb = 0;
       s_loop_upd_cc = 0;

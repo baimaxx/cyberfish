@@ -6,8 +6,12 @@
 
 #define SCR_W 480
 #define SCR_H 640
-#define BB_LINES 16
-#define NBLOCKS (SCR_H / BB_LINES)
+// 分桶粒度：每 16 行一张图元表。与显示的 DMA 大块（display.h 的 BOUNCE_LINES=32 行）无关。
+#define BIN_LINES 16
+#define NBLOCKS (SCR_H / BIN_LINES)
+
+// 位域打包助手：字段布局只在这里定义，读写共用同一组 *_S / *_W，static_assert 保证不重叠、不越界。
+#define LAYOUT_MASK(w) ((1u << (w)) - 1u)
 
 #define MAX_FISH 12
 // 同时存活的鱼上限。存盘槽位有 12 个，但鱼全挤在同一片区域时单块 ISR 会顶穿 DMA 窗口，
@@ -24,14 +28,50 @@
 #define FISH_POOL_WORDS 5632
 // 行头字：xg(0..8) | wl(9..12) | xs(13..21) | wr(22..25) | n_runs(26..29)
 // 光晕左右两段（加亮，坐标已裁到屏内），wl/wr 为 0 表示没有；n_runs 是不透明色块数。
-#define FROW_XG(h) ((int)((h) & 0x1FF))
-#define FROW_WL(h) ((int)(((h) >> 9) & 15))
-#define FROW_XS(h) ((int)(((h) >> 13) & 0x1FF))
-#define FROW_WR(h) ((int)(((h) >> 22) & 15))
-#define FROW_NR(h) ((int)(((h) >> 26) & 15))
+#define FROW_XG_S 0
+#define FROW_XG_W 9
+#define FROW_WL_S 9
+#define FROW_WL_W 4
+#define FROW_XS_S 13
+#define FROW_XS_W 9
+#define FROW_WR_S 22
+#define FROW_WR_W 4
+#define FROW_NR_S 26
+#define FROW_NR_W 4
+static_assert(FROW_WL_S == FROW_XG_S + FROW_XG_W, "FROW layout");
+static_assert(FROW_XS_S == FROW_WL_S + FROW_WL_W, "FROW layout");
+static_assert(FROW_WR_S == FROW_XS_S + FROW_XS_W, "FROW layout");
+static_assert(FROW_NR_S == FROW_WR_S + FROW_WR_W, "FROW layout");
+static_assert(FROW_NR_S + FROW_NR_W <= 32, "FROW overflow");
+#define FROW_XG(h) ((int)(((h) >> FROW_XG_S) & LAYOUT_MASK(FROW_XG_W)))
+#define FROW_WL(h) ((int)(((h) >> FROW_WL_S) & LAYOUT_MASK(FROW_WL_W)))
+#define FROW_XS(h) ((int)(((h) >> FROW_XS_S) & LAYOUT_MASK(FROW_XS_W)))
+#define FROW_WR(h) ((int)(((h) >> FROW_WR_S) & LAYOUT_MASK(FROW_WR_W)))
+#define FROW_NR(h) ((int)(((h) >> FROW_NR_S) & LAYOUT_MASK(FROW_NR_W)))
+static inline uint32_t pack_frow(int xg, int wl, int xs, int wr, int nr) {
+  return (((uint32_t)xg & LAYOUT_MASK(FROW_XG_W)) << FROW_XG_S) |
+         (((uint32_t)wl & LAYOUT_MASK(FROW_WL_W)) << FROW_WL_S) |
+         (((uint32_t)xs & LAYOUT_MASK(FROW_XS_W)) << FROW_XS_S) |
+         (((uint32_t)wr & LAYOUT_MASK(FROW_WR_W)) << FROW_WR_S) |
+         (((uint32_t)nr & LAYOUT_MASK(FROW_NR_W)) << FROW_NR_S);
+}
 // 色块头：x0(0..8) | w(9..17) | last(18)；后面紧跟 ceil(w/2) 个字的像素
-#define FBLK_X0(h) ((int)((h) & 0x1FF))
-#define FBLK_W(h) ((int)(((h) >> 9) & 0x1FF))
+#define FBLK_X0_S 0
+#define FBLK_X0_W 9
+#define FBLK_W_S 9
+#define FBLK_W_W 9
+#define FBLK_LAST_S 18
+#define FBLK_LAST_W 1
+static_assert(FBLK_W_S == FBLK_X0_S + FBLK_X0_W, "FBLK layout");
+static_assert(FBLK_LAST_S == FBLK_W_S + FBLK_W_W, "FBLK layout");
+static_assert(FBLK_LAST_S + FBLK_LAST_W <= 32, "FBLK overflow");
+#define FBLK_X0(h) ((int)(((h) >> FBLK_X0_S) & LAYOUT_MASK(FBLK_X0_W)))
+#define FBLK_W(h) ((int)(((h) >> FBLK_W_S) & LAYOUT_MASK(FBLK_W_W)))
+static inline uint32_t pack_fblk(int x0, int w, int last) {
+  return (((uint32_t)x0 & LAYOUT_MASK(FBLK_X0_W)) << FBLK_X0_S) |
+         (((uint32_t)w & LAYOUT_MASK(FBLK_W_W)) << FBLK_W_S) |
+         (((uint32_t)last & LAYOUT_MASK(FBLK_LAST_W)) << FBLK_LAST_S);
+}
 // 调色板下标：0..SPINE_N-1 是各节颜色，后面是描边/高光/光晕/眼/鳍
 enum {
   FP_DISC = 0,
@@ -72,8 +112,8 @@ enum {
 #define SAND_ROWS (BOT_HUD_Y - SAND_Y0)
 // HUD 条带里 ISR 直接拷缓存的两段：顶部三块（y 0..47）和底部两块（y 608..639）。
 // 图元不能跨在它们的边界上，否则一半走缓存一半实时，会被劈成两半。
-#define HUD_CACHE_Y1 (3 * BB_LINES)   // 顶部缓存的下一行（48）
-#define HUD_CACHE_Y2 (38 * BB_LINES)  // 底部缓存的起始行（608）
+#define HUD_CACHE_Y1 (3 * BIN_LINES)   // 顶部缓存的下一行（48）
+#define HUD_CACHE_Y2 (38 * BIN_LINES)  // 底部缓存的起始行（608）
 
 // 分桶里的图元类型，插入顺序就是画家算法顺序
 enum {
@@ -113,14 +153,48 @@ struct FishSnap {
 // bw = 0 这行没有；hw = 0 没高光，hx0_rel 是高光起点相对 bx0 的偏移；lw/rw 是左右光晕宽度；
 // rl/rr = 原始左右端点在屏内、要描边（被屏幕边缘裁掉的那端不描边）。
 // 实测上限：普通水草 bw 17 / hw 5 / rel 9，石头 bw 59 / hw 51 / rel 7，都装得下。
-#define PROW_BX0(v) ((int)((v) & 0x1FF))
-#define PROW_BW(v) ((int)(((v) >> 9) & 63))
-#define PROW_HX0(v) ((int)(((v) >> 15) & 15))
-#define PROW_HW(v) ((int)(((v) >> 19) & 63))
-#define PROW_LW(v) ((int)(((v) >> 25) & 3))
-#define PROW_RW(v) ((int)(((v) >> 27) & 3))
-#define PROW_RL(v) ((int)(((v) >> 29) & 1))
-#define PROW_RR(v) ((int)(((v) >> 30) & 1))
+#define PROW_BX0_S 0
+#define PROW_BX0_W 9
+#define PROW_BW_S 9
+#define PROW_BW_W 6
+#define PROW_HX0_S 15
+#define PROW_HX0_W 4
+#define PROW_HW_S 19
+#define PROW_HW_W 6
+#define PROW_LW_S 25
+#define PROW_LW_W 2
+#define PROW_RW_S 27
+#define PROW_RW_W 2
+#define PROW_RL_S 29
+#define PROW_RL_W 1
+#define PROW_RR_S 30
+#define PROW_RR_W 1
+static_assert(PROW_BW_S == PROW_BX0_S + PROW_BX0_W, "PROW layout");
+static_assert(PROW_HX0_S == PROW_BW_S + PROW_BW_W, "PROW layout");
+static_assert(PROW_HW_S == PROW_HX0_S + PROW_HX0_W, "PROW layout");
+static_assert(PROW_LW_S == PROW_HW_S + PROW_HW_W, "PROW layout");
+static_assert(PROW_RW_S == PROW_LW_S + PROW_LW_W, "PROW layout");
+static_assert(PROW_RL_S == PROW_RW_S + PROW_RW_W, "PROW layout");
+static_assert(PROW_RR_S == PROW_RL_S + PROW_RL_W, "PROW layout");
+static_assert(PROW_RR_S + PROW_RR_W <= 32, "PROW overflow");
+#define PROW_BX0(v) ((int)(((v) >> PROW_BX0_S) & LAYOUT_MASK(PROW_BX0_W)))
+#define PROW_BW(v) ((int)(((v) >> PROW_BW_S) & LAYOUT_MASK(PROW_BW_W)))
+#define PROW_HX0(v) ((int)(((v) >> PROW_HX0_S) & LAYOUT_MASK(PROW_HX0_W)))
+#define PROW_HW(v) ((int)(((v) >> PROW_HW_S) & LAYOUT_MASK(PROW_HW_W)))
+#define PROW_LW(v) ((int)(((v) >> PROW_LW_S) & LAYOUT_MASK(PROW_LW_W)))
+#define PROW_RW(v) ((int)(((v) >> PROW_RW_S) & LAYOUT_MASK(PROW_RW_W)))
+#define PROW_RL(v) ((int)(((v) >> PROW_RL_S) & LAYOUT_MASK(PROW_RL_W)))
+#define PROW_RR(v) ((int)(((v) >> PROW_RR_S) & LAYOUT_MASK(PROW_RR_W)))
+static inline uint32_t pack_prow(int bx0, int bw, int hx0, int hw, int lw, int rw, int rl, int rr) {
+  return (((uint32_t)bx0 & LAYOUT_MASK(PROW_BX0_W)) << PROW_BX0_S) |
+         (((uint32_t)bw & LAYOUT_MASK(PROW_BW_W)) << PROW_BW_S) |
+         (((uint32_t)hx0 & LAYOUT_MASK(PROW_HX0_W)) << PROW_HX0_S) |
+         (((uint32_t)hw & LAYOUT_MASK(PROW_HW_W)) << PROW_HW_S) |
+         (((uint32_t)lw & LAYOUT_MASK(PROW_LW_W)) << PROW_LW_S) |
+         (((uint32_t)rw & LAYOUT_MASK(PROW_RW_W)) << PROW_RW_S) |
+         (((uint32_t)rl & LAYOUT_MASK(PROW_RL_W)) << PROW_RL_S) |
+         (((uint32_t)rr & LAYOUT_MASK(PROW_RR_W)) << PROW_RR_S);
+}
 
 struct PlantSnap {
   uint32_t row[PLANT_ROWS];
@@ -224,6 +298,21 @@ struct Snapshot {
   uint8_t bin_n[NBLOCKS];
   uint16_t bin[NBLOCKS][BIN_CAP];
 };
-#define BIN_IDX(e) ((int)((e) & 0xFF))
-#define BIN_TYPE(e) ((int)(((e) >> 8) & 15))
-#define BIN_MASK(e) ((int)((e) >> 12))
+#define BIN_IDX_S 0
+#define BIN_IDX_W 8
+#define BIN_TYPE_S 8
+#define BIN_TYPE_W 4
+#define BIN_MASK_S 12
+#define BIN_MASK_W 4
+static_assert(BIN_TYPE_S == BIN_IDX_S + BIN_IDX_W, "BIN layout");
+static_assert(BIN_MASK_S == BIN_TYPE_S + BIN_TYPE_W, "BIN layout");
+static_assert(BIN_MASK_S + BIN_MASK_W <= 16, "BIN overflow");
+#define BIN_PAYLOAD_MASK 0x0FFFu  // idx + type 两字段（查“这条鱼是否进桶”用）
+#define BIN_IDX(e) ((int)(((e) >> BIN_IDX_S) & LAYOUT_MASK(BIN_IDX_W)))
+#define BIN_TYPE(e) ((int)(((e) >> BIN_TYPE_S) & LAYOUT_MASK(BIN_TYPE_W)))
+#define BIN_MASK(e) ((int)(((e) >> BIN_MASK_S) & LAYOUT_MASK(BIN_MASK_W)))
+static inline uint16_t pack_bin(int type, int idx, int mask) {
+  return (uint16_t)((((uint32_t)idx & LAYOUT_MASK(BIN_IDX_W)) << BIN_IDX_S) |
+                    (((uint32_t)type & LAYOUT_MASK(BIN_TYPE_W)) << BIN_TYPE_S) |
+                    (((uint32_t)mask & LAYOUT_MASK(BIN_MASK_W)) << BIN_MASK_S));
+}

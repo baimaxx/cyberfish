@@ -15,7 +15,7 @@ SETTLE = float(sys.argv[2]) if len(sys.argv) > 2 else 12.0
 SECS = float(sys.argv[3]) if len(sys.argv) > 3 else 60.0
 MASKS = [int(a) for a in sys.argv[4:]] or [0, 1, 4, 8]
 ACTS = "fffffwwllhhs"
-PAT = re.compile(r"y=\s*(\d+)\s+([0-9.]+)us.*over=(\d+)/(\d+)")
+PAT = re.compile(r"y=(\d+)\s+us=([0-9.]+).*?over=(\d+)\s+n=(\d+)")
 
 s = serial.Serial(PORT, 115200, timeout=0.3)
 time.sleep(SETTLE)

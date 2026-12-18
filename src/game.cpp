@@ -442,8 +442,8 @@ static uint32_t s_sv_wr_off = 0;    // 已写到缓冲的偏移
 static bool s_sv_wr_inwin = false;  // 本帧的窗口已经写过一块
 static bool s_sv_wr_again = false;  // 写到一半又有人要存盘：写完这轮再存一份最新的
 
-// 帧末窗口的起点：最后两块的起始像素位置
-#define SV_SAFE_PX ((int32_t)(SCR_W * SCR_H) - 2 * BB_LINES * SCR_W)
+// 帧末窗口的起点：最后一个 32 行 bounce 块（整块都是底部 HUD 缓存行）的起始像素
+#define SV_SAFE_PX ((int32_t)(SCR_W * SCR_H) - BOUNCE_LINES * SCR_W)
 
 static void sv_begin();
 
@@ -459,7 +459,7 @@ static void sv_after_chunk() {
 
 static void sv_wait_window() {
   // 写 flash 会把非 IRAM 的中断屏蔽，屏幕中断一被推迟，DMA 拿不到数据就是横线。
-  // 等到帧末再写：之后还有 2 块扫描加垂直消隐，约 2.7ms 空档。
+  // 等到帧末再写：之后还有最后一块扫描加垂直消隐，约 2ms 级空档。
   // 一块写完后，下一块必须等下一帧的帧末：先等 ISR 离开帧末窗口（新的一帧开始），
   // 再等它走到最后两块。用 yield() 而不是 delay(1)——delay(1) 实际会睡十几到几十毫秒，
   // 一觉睡过整个空档，几块就挤进同一个窗口，窗口一超就是横线。
@@ -479,7 +479,7 @@ static void sv_step() {
     s_sv_wr_inwin = false;
   }
   if (!s_sv_wr_addr || s_sv_wr_inwin) return;
-  if (g_lcd_px < SV_SAFE_PX || g_lcd_px >= SV_SAFE_PX + BB_LINES * SCR_W) return;
+  if (g_lcd_px < SV_SAFE_PX) return;
   s_sv_wr_inwin = true;
   esp_flash_write(esp_flash_default_chip, s_sv_buf + s_sv_wr_off, s_sv_wr_addr + s_sv_wr_off,
                   SV_CHUNK);
@@ -1323,17 +1323,17 @@ static void bin_add(Snapshot *s, int y0, int y1, int type, int idx) {
   // 会被劈成两半：缓存那半 8Hz、实时那半跟屏幕同步，点一下内容一变就闪。
   if ((y0 < HUD_CACHE_Y1 && y1 >= HUD_CACHE_Y1) || (y0 < HUD_CACHE_Y2 && y1 >= HUD_CACHE_Y2))
     s_hud_straddle++;
-  int b0 = y0 / BB_LINES, b1 = y1 / BB_LINES;
+  int b0 = y0 / BIN_LINES, b1 = y1 / BIN_LINES;
   if (b0 < 0) b0 = 0;
   if (b1 > NBLOCKS - 1) b1 = NBLOCKS - 1;
   for (int b = b0; b <= b1; b++) {
-    int a = y0 - b * BB_LINES, c = y1 - b * BB_LINES;
+    int a = y0 - b * BIN_LINES, c = y1 - b * BIN_LINES;
     if (a < 0) a = 0;
-    if (c > BB_LINES - 1) c = BB_LINES - 1;
+    if (c > BIN_LINES - 1) c = BIN_LINES - 1;
     int mask = 0;
     for (int g = a >> 2; g <= (c >> 2); g++) mask |= 1 << g;
     if (s->bin_n[b] < BIN_CAP)
-      s->bin[b][s->bin_n[b]++] = (uint16_t)((mask << 12) | (type << 8) | idx);
+      s->bin[b][s->bin_n[b]++] = pack_bin(type, idx, mask);
     else render_bin_overflow_inc();
   }
 }
@@ -1597,10 +1597,10 @@ static void build_fish(Snapshot *s, Fish *f) {
   bin_add(s, y0, y1, P_FISH, s->nfish);
   // 诊断：分桶满了会把这格丢掉，鱼身上就缺一条横带。查一遍有没有漏掉的块。
   const uint16_t tag = (uint16_t)((P_FISH << 8) | s->nfish);
-  for (int b = y0 / BB_LINES; b <= y1 / BB_LINES && b < NBLOCKS; b++) {
+  for (int b = y0 / BIN_LINES; b <= y1 / BIN_LINES && b < NBLOCKS; b++) {
     bool found = false;
     for (int k = 0; k < s->bin_n[b]; k++)
-      if ((s->bin[b][k] & 0x0FFF) == tag) { found = true; break; }
+      if ((s->bin[b][k] & BIN_PAYLOAD_MASK) == tag) { found = true; break; }
     if (!found) s_fish_band_missing++;
   }
   s->nfish++;

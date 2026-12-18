@@ -40,7 +40,7 @@ def main():
             continue
         out = []
         for key in ("max=", "lat=", "blk0=", "over=", "miss=", "bad=", "fishskip=",
-                    "fishband=", "fishhud=", "bakedrop=", "hudrace=", "hudms=", "span="):
+                    "fishskip_pool=", "fishband=", "fishhud=", "fpool=", "hudrace=", "hudms="):
             i = line.find(key)
             if i < 0:
                 continue

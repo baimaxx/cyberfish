@@ -32,10 +32,10 @@ for i in range(12):
         t0 = time.time()
         while time.time() - t0 < 1.5:
             line = s.readline().decode("utf-8", "replace")
-            m = re.search(r"max=(\d+)us\s+over=(\d+)", line)
+            m = re.search(r"\bmax=([0-9.]+).*?\bover=([0-9.]+)", line)
             if m:
-                mx = max(mx, int(m.group(1)))
-                over += int(m.group(2))
+                mx = max(mx, int(float(m.group(1))))
+                over += int(float(m.group(2)))
         time.sleep(2.5)
     print(f"{label:32s} over={over:5d}  max={mx}us", flush=True)
 s.close()
