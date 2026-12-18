@@ -700,6 +700,12 @@ void loop() {
         buzzer_note(PENTA[idx], 200);
         Serial.printf("[note] %d -> %dHz\n", idx, PENTA[idx]);
       }
+    } else if (ch == 'X') {  // 调试：设品种，格式 "X2 6\n"
+      char buf[32];
+      const size_t n = Serial.readBytesUntil('\n', buf, sizeof(buf) - 1);
+      buf[n] = 0;
+      int idx, kind;
+      if (sscanf(buf, "%d %d", &idx, &kind) == 2) game_debug_set_kind(idx, kind);
     } else if (ch == 'K') {  // 调试：设体长，格式 "K300\n"（全部）或 "K2 300\n"（只第 2 条）
       char buf[32];
       const size_t n = Serial.readBytesUntil('\n', buf, sizeof(buf) - 1);

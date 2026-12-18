@@ -19,6 +19,7 @@ void game_prof(uint32_t *out, bool reset);
 void game_bake_stat(uint32_t *out, bool reset);
 void game_save_erase();       // 串口调试用：擦掉裸存档区
 void game_debug_roll_kind();               // 串口调试用：把活着的鱼的品种全部重新随机
+void game_debug_set_kind(int which, int kind);  // 串口调试用：把指定槽位的鱼设成指定品种
 void game_debug_set_len(int which, float len);  // 串口调试用：把指定槽位的鱼设成指定体长
 void game_debug_set_happy(int which, float happy);  // 串口调试用：把指定槽位的鱼设成指定心情
 
