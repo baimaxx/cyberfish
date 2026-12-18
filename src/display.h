@@ -2,6 +2,10 @@
 #include <stdint.h>
 #include "esp_lcd_panel_ops.h"
 
+// 每个 bounce buffer 的行数（必须能整除 640）。两块共 2 * 32 * 480 * 2 = 60KB 内部 RAM。
+// 行数越多，单次回调的 DMA 窗口越长（32 行 → 两倍于 16 行的窗口），用来吸收鱼群聚团时的单块尖峰。
+#define BOUNCE_LINES 32
+
 extern esp_lcd_panel_handle_t panel_handle;
 
 // pclk_hz 只是请求值，LCD_CAM 只能整数分频（240MHz / n），实际值用 display_actual_pclk() 查

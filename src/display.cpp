@@ -12,11 +12,7 @@ esp_lcd_panel_handle_t panel_handle = nullptr;
 
 static spi_device_handle_t s_spi = nullptr;
 
-// 每个 bounce buffer 的行数。必须能整除 640（驱动要求 fb_size % bb_size == 0）。
-// 16 行 = 15360 字节，两块共 30KB 内部 RAM。
-// 试过 32 行：帧虽然完整，但单次 DMA 传输 30KB 太慢，整帧被拖到 40fps，
-// 所以还是 16 行 + 把 ISR 压到 4 cyc/px 左右更划算。
-#define BB_LINES 16
+// 每个 bounce buffer 的行数见 display.h 的 BOUNCE_LINES（32 行，必须能整除 640）。
 
 // ST7701 面板时序（Waveshare 2.8B 示例参数）：行 480+8+10+50=548，场 640+2+18+8=668。
 // 以前用的 10/70/60 与 10/20/20（行 620、场 690）消隐更长，同样 PCLK 下刷新率更低。
@@ -146,7 +142,7 @@ static bool rgb_panel_init(uint32_t pclk_hz) {
   cfg.data_width = 16;
   cfg.bits_per_pixel = 16;
   cfg.num_fbs = 0;
-  cfg.bounce_buffer_size_px = BB_LINES * LCD_H_RES;
+  cfg.bounce_buffer_size_px = BOUNCE_LINES * LCD_H_RES;
   cfg.dma_burst_size = 64;
   cfg.hsync_gpio_num = PIN_LCD_HSYNC;
   cfg.vsync_gpio_num = PIN_LCD_VSYNC;
@@ -231,11 +227,11 @@ uint32_t display_refresh_hz() {
   return pclk / (LCD_H_TOTAL * LCD_V_TOTAL);
 }
 
-// 一个 16 行块被 DMA 读走的时间（us）：ISR 必须在这段时间内把下一块填好，否则撕屏
+// 一个 32 行块被 DMA 读走的时间（us）：ISR 必须在这段时间内把下一块填好，否则撕屏
 uint32_t display_block_us() {
   uint32_t pclk = display_actual_pclk();
   if (!pclk) return 0;
-  return (uint32_t)((uint64_t)BB_LINES * LCD_H_TOTAL * 1000000u / pclk);
+  return (uint32_t)((uint64_t)BOUNCE_LINES * LCD_H_TOTAL * 1000000u / pclk);
 }
 
 uint32_t display_vsync_count() { return s_vsync_cnt; }

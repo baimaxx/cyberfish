@@ -24,7 +24,7 @@ static volatile uint32_t s_miss = 0;    // pos_px 不连续 = 有块被丢掉
 static volatile uint32_t s_badframe = 0;
 static volatile uint32_t s_over = 0;    // 单次回调超过 DMA 窗口：这一块会被撕
 static uint32_t s_expect_px = 0;
-static volatile uint32_t s_blk_cc[NBLOCKS];   // 每 16 行块累计的 ISR 周期，'g' 打印
+static volatile uint32_t s_blk_cc[NBLOCKS];   // 每块累计的 ISR 周期（按块首所在 16 行格归档），'g' 打印
 static volatile uint32_t s_blk_n[NBLOCKS];    // 每块回调次数：一帧里被重画多次说明 DMA 饿过
 static volatile uint32_t s_blk_over[NBLOCKS]; // 每块超窗口的次数：定位尖峰出在哪
 
@@ -186,7 +186,7 @@ bool IRAM_ATTR render_bounce(void *buf, int pos_px, int len_bytes) {
       }
     }
     if (s_cap_go) {
-      // 回调一次给的是一整块（16 行），要在这个块里逐行挑，不能只挑块首那一行
+      // 回调一次给的是一整块，要在这个块里逐行挑，不能只挑块首那一行
       const int y0 = pos_px / SCR_W;
       const int rows = len_bytes / (SCR_W * 2);
       for (int r = 0; r < rows; r++) {
@@ -311,7 +311,7 @@ static void dump_frame() {
   cap_send();
 }
 
-// 'g'：每 16 行块的平均 ISR 开销。只打最慢的几块——40 行全打会把串口输出撑爆，
+// 'g'：每 32 行块的平均 ISR 开销。只打最慢的几块——全打会把串口输出撑爆，
 // 反而什么都读不全。
 #define WORST_N 6
 static uint32_t s_blk_last[NBLOCKS];
@@ -338,7 +338,7 @@ static void print_block_profile() {
     const float per_cb = (float)c / (float)k;
     items[n].b = b;
     items[n].us = per_cb / 240.0f;
-    items[n].cyc = per_cb / (SCR_W * BB_LINES);
+    items[n].cyc = per_cb / (SCR_W * BOUNCE_LINES);
     items[n].over = o;
     items[n].cb = k;
     n++;
@@ -386,12 +386,14 @@ void setup() {
   render_init();
   game_init();
 
-  // LCD_CAM 只能把 240MHz 整数分频。面板官方时序行 548 / 场 668，9 分频 → 26.7MHz、
-  // 72.8Hz，每个 16 行块的 DMA 窗口 328us；实测最慢的块 242us，有余量不超窗。
-  if (!display_init(240000000 / 9)) {
+  // LCD_CAM 只能把 240MHz 整数分频。面板官方时序行 548 / 场 668，11 分频 → 21.8MHz、
+  // 59.7Hz，每个 32 行块的 DMA 窗口约 806us；10 分频 65.5Hz 窗口只有 730us，
+  // 鱼群扎堆在沙底吃食时单块会超窗，一超就是横条撕裂。
+  if (!display_init(240000000 / 11)) {
     Serial.println("[lcd] init failed");
     return;
   }
+  render_alloc_hud();
   render_alloc_bake();
   if (!touch_init()) Serial.println("[touch] init failed");
   if (!imu_init()) Serial.println("[imu] QMI8658 init failed");
@@ -568,7 +570,7 @@ void loop() {
     else if (ch == 'J') cap_send();
     else if (ch == 'p') want_stats = true;
     else if (ch == 'H') render_hole_print();  // 调试：打印鱼身中间空行的现场
-    else if (ch == 'S') render_span_print(render_cur_snapshot());  // 调试：打印第一条鱼的段表
+    else if (ch == 'S') render_span_print(render_cur_snapshot());  // 调试：打印第一条鱼的色块
     else if (ch == 'Q') game_fish_states();  // 调试：打印每条鱼的状态
     else if (ch == 'W') game_save_now();  // 调试：立刻存一次
     else if (ch == 'E') game_save_erase();  // 调试：擦掉裸存档区
@@ -697,14 +699,14 @@ void loop() {
     float secs = (ms - last_ms) * 1e-3f;
     if (secs < 0.2f) secs = 0.2f;
     Serial.setTxTimeoutMs(100);
-    Serial.printf("[lb] t=%lu %.1f fps  isr=%.2f cyc/px  cpf=%.0fus  max=%luus  lat=%luus@%ld>%ld  blk0=%luus  over=%lu  miss=%lu  bad=%lu  fish=%d  heap=%u  ovf=%lu  span=%lu/%d  hudrace=%lu hudempty=%lu hudms=%luus  fishskip=%lu/%lu fishband=%lu fishhud=%lu sideflip=%lu straddle=%lu loopavg=%luus loopmax=%luus pollavg=%luus pollmax=%luus period=%luus fishhole=%lu bakedrop=%lu bakepeak=%lu/%d  tod=%.3f night=%.2f\n",
+    Serial.printf("[lb] t=%lu %.1f fps  isr=%.2f cyc/px  cpf=%.0fus  max=%luus  lat=%luus@%ld>%ld  blk0=%luus  over=%lu  miss=%lu  bad=%lu  fish=%d  heap=%u  ovf=%lu  fpool=%lu/%d  hudrace=%lu hudempty=%lu hudms=%luus  fishskip=%lu/%lu fishband=%lu fishhud=%lu sideflip=%lu straddle=%lu loopavg=%luus loopmax=%luus pollavg=%luus pollmax=%luus period=%luus fishhole=%lu rowblk=%lu/%d  tod=%.3f night=%.2f\n",
                   (unsigned long)ms, (f - last_frame) / secs, cyc, (f > last_frame) ? (float)(cc - last_cc) / 240.0f / (float)(f - last_frame) : 0.0f,
                   (unsigned long)(s_max_cc / 240), (unsigned long)(s_lat_max / 240),
                   (long)s_lat_px[0], (long)s_lat_px[1], (unsigned long)(s_blk0_gap_max / 240),
                   (unsigned long)(s_over - last_over),
                   (unsigned long)(mi - last_miss), (unsigned long)(bf - last_bad), game_fish_alive(),
                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                  (unsigned long)render_bin_overflow(), (unsigned long)render_fspan_peak(), FISH_SPAN_POOL,
+                  (unsigned long)render_bin_overflow(), (unsigned long)render_fpool_peak(), FISH_POOL_WORDS,
                   (unsigned long)render_hud_race(), (unsigned long)render_hud_empty(),
                   (unsigned long)render_hud_rebuild_max(),
                   (unsigned long)render_fish_skip_rows(), (unsigned long)render_fish_skip_pool(),
@@ -714,7 +716,7 @@ void loop() {
                   (unsigned long)(s_poll_n ? (uint32_t)(s_poll_cc / s_poll_n / 240) : 0), (unsigned long)(s_poll_max / 240),
                   (unsigned long)(s_period_n ? s_period_sum / s_period_n : 0),
                   (unsigned long)render_fish_hole(),
-                  (unsigned long)render_bake_drop(), (unsigned long)render_bake_peak(), FISH_SPANS_MAX,
+                  (unsigned long)render_bake_peak(), 15,
                   game_tod(), game_night());
     Serial.printf("[lb2] loops=%.0f/s\n", (s_loops - last_loops) / secs);
     {
@@ -724,7 +726,7 @@ void loop() {
       const uint32_t nn = s_loop_n ? s_loop_n : 1;
       uint32_t bk[4];
       game_bake_stat(bk, true);
-      Serial.printf("[pf] n=%lu upd=%lu pub=%lu | build=%lu hudrb=%lu | gf=%lu gw=%lu gs=%lu gsv=%lu gtot=%lu bf=%lu bp=%lu bakecall=%lu fgeo=%lu fcol=%lu | r: blk=%lu bgb=%lu row=%lu surf=%lu rip=%lu sand=%lu plnt=%lu part=%lu bub=%lu fish=%lu food=%lu spk=%lu bar=%lu txt=%lu hud=%lu tot=%lu fprep=%lu frow=%lu ftail=%lu | bk: rows=%lu gh=%lu gl=%lu sp=%lu\n",
+      Serial.printf("[pf] n=%lu upd=%lu pub=%lu | build=%lu hudrb=%lu | gf=%lu gw=%lu gs=%lu gsv=%lu gtot=%lu bf=%lu bp=%lu bakecall=%lu fgeo=%lu fcol=%lu | r: blk=%lu bgb=%lu row=%lu surf=%lu hud=%lu tot=%lu fprep=%lu frow=%lu ftail=%lu | bk: rows=%lu gh=%lu gl=%lu w=%lu\n",
                     (unsigned long)nn,
                     (unsigned long)(s_loop_upd_cc / nn / 240), (unsigned long)(s_loop_pub_cc / nn / 240),
                     (unsigned long)(s_prof_build / nn / 240), (unsigned long)(s_prof_hudrb / nn / 240),
@@ -735,11 +737,6 @@ void loop() {
                     (unsigned long)(gp[8] / nn / 240), (unsigned long)(gp[9] / nn / 240),
                     (unsigned long)(rp[0] / nn / 240), (unsigned long)(rp[1] / nn / 240),
                     (unsigned long)(rp[2] / nn / 240), (unsigned long)(rp[3] / nn / 240),
-                    (unsigned long)(rp[4] / nn / 240), (unsigned long)(rp[5] / nn / 240),
-                    (unsigned long)(rp[6] / nn / 240), (unsigned long)(rp[7] / nn / 240),
-                    (unsigned long)(rp[8] / nn / 240), (unsigned long)(rp[9] / nn / 240),
-                    (unsigned long)(rp[10] / nn / 240), (unsigned long)(rp[11] / nn / 240),
-                    (unsigned long)(rp[12] / nn / 240), (unsigned long)(rp[13] / nn / 240),
                     (unsigned long)(rp[15] / nn / 240), (unsigned long)(rp[14] / nn / 240),
                     (unsigned long)(rp[16] / nn / 240), (unsigned long)(rp[17] / nn / 240),
                     (unsigned long)(rp[18] / nn / 240),
@@ -772,7 +769,7 @@ void loop() {
     last_bad = bf;
   }
 
-  // 不能在这里 delay(1)：一次要睡掉十几毫秒，主循环就跟不上屏幕的 72.8Hz，
+  // 不能在这里 delay(1)：一次要睡掉十几毫秒，主循环就跟不上屏幕的 59.7Hz，
   // publish() 一帧只能跑一次，鱼的位置更新和显示对不上，看着就是抖/闪。
   // 改成只让出 CPU 不睡。
   yield();

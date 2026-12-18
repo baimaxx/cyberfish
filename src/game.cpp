@@ -395,8 +395,8 @@ static float fish_scale_of(uint8_t pad, int i) {
 static uint8_t fish_scale_pad(float s) {
   return (uint8_t)(clampf((s - FISH_SCALE_MIN) / FISH_SCALE_SPAN, 0.02f, 1.0f) * 255.0f + 0.5f);
 }
-// 体长上限：喂到这么大就不再长了。缸宽 480，150px 已经是缸里的大鱼。
-#define FISH_LEN_MAX 150.0f
+// 体长上限：喂到这么大就不再长了。缸宽 480，75px 已经是缸里的大鱼。
+#define FISH_LEN_MAX 75.0f
 static inline float fish_len(float growth, float scale) { return (12.0f + growth * 29.0f) * scale; }
 static inline float fish_growth_max(float scale) { return (FISH_LEN_MAX / scale - 12.0f) / 29.0f; }
 
@@ -1327,7 +1327,13 @@ static void bin_add(Snapshot *s, int y0, int y1, int type, int idx) {
   if (b0 < 0) b0 = 0;
   if (b1 > NBLOCKS - 1) b1 = NBLOCKS - 1;
   for (int b = b0; b <= b1; b++) {
-    if (s->bin_n[b] < BIN_CAP) s->bin[b][s->bin_n[b]++] = (uint16_t)((type << 8) | idx);
+    int a = y0 - b * BB_LINES, c = y1 - b * BB_LINES;
+    if (a < 0) a = 0;
+    if (c > BB_LINES - 1) c = BB_LINES - 1;
+    int mask = 0;
+    for (int g = a >> 2; g <= (c >> 2); g++) mask |= 1 << g;
+    if (s->bin_n[b] < BIN_CAP)
+      s->bin[b][s->bin_n[b]++] = (uint16_t)((mask << 12) | (type << 8) | idx);
     else render_bin_overflow_inc();
   }
 }
@@ -1383,6 +1389,8 @@ static void build_plant(Snapshot *s, int i, float wave) {
   const Plant *p = &s_plant[i];
   PlantSnap *o = &s->plant[s->nplant];
   const float base = render_sand_top((int)clampf(p->x, 0, SCR_W - 1));
+  int16_t sx[PLANT_SEG], sy[PLANT_SEG];
+  uint8_t sr[PLANT_SEG];
   int y0 = 32767, y1 = -32768;
   for (int k = 0; k < PLANT_SEG; k++) {
     const float u = (float)k * (1.0f / (float)(PLANT_SEG - 1));
@@ -1399,11 +1407,11 @@ static void build_plant(Snapshot *s, int i, float wave) {
       const float sp = p->h / (float)(PLANT_SEG - 1);
       r = sp * (p->kind == 2 ? 0.92f - 0.16f * u : 0.78f - 0.12f * u);
     }
-    o->sx[k] = (int16_t)(x + 0.5f);
-    o->sy[k] = (int16_t)(y + 0.5f);
-    o->sr[k] = (uint8_t)(r < 1 ? 1 : r);
-    if (o->sy[k] - o->sr[k] - 3 < y0) y0 = o->sy[k] - o->sr[k] - 3;
-    if (o->sy[k] + o->sr[k] + 3 > y1) y1 = o->sy[k] + o->sr[k] + 3;
+    sx[k] = (int16_t)(x + 0.5f);
+    sy[k] = (int16_t)(y + 0.5f);
+    sr[k] = (uint8_t)(r < 1 ? 1 : r);
+    if (sy[k] - sr[k] - 3 < y0) y0 = sy[k] - sr[k] - 3;
+    if (sy[k] + sr[k] + 3 > y1) y1 = sy[k] + sr[k] + 3;
   }
   if (p->kind == 1) {
     o->cbody = rgb565(52, 56, 74);
@@ -1422,7 +1430,7 @@ static void build_plant(Snapshot *s, int i, float wave) {
   if (y0 > y1) return;
   o->y0 = (int16_t)y0;
   o->y1 = (int16_t)y1;
-  if (!render_bake_plant(s, o)) return;
+  if (!render_bake_plant(o, sx, sy, sr)) return;
   bin_add(s, y0, y1, P_PLANT, s->nplant);
   s->nplant++;
 }
@@ -1578,21 +1586,21 @@ static void build_fish(Snapshot *s, Fish *f) {
   o->y1 = (int16_t)y1;
   const uint32_t g2 = xthal_get_ccount();
   s_gprof[9] += g2 - g1;
-  const uint16_t span_before = s->fspan_n;
+  const uint16_t pool_before = s->fpool_n;
   const int baked = render_bake_fish(s, o);
   s_gprof[7] += xthal_get_ccount() - g2;
-  if (!baked) return;  // 段池放不下：这条鱼这一帧不画
+  if (!baked) return;  // 像素池放不下：这条鱼这一帧不画
   s_bk_stat[0] += o->rows;
   s_bk_stat[1] += o->ghost;
   s_bk_stat[2] += o->glow ? 1 : 0;
-  s_bk_stat[3] += (uint32_t)(s->fspan_n - span_before);
+  s_bk_stat[3] += (uint32_t)(s->fpool_n - pool_before);
   bin_add(s, y0, y1, P_FISH, s->nfish);
   // 诊断：分桶满了会把这格丢掉，鱼身上就缺一条横带。查一遍有没有漏掉的块。
   const uint16_t tag = (uint16_t)((P_FISH << 8) | s->nfish);
   for (int b = y0 / BB_LINES; b <= y1 / BB_LINES && b < NBLOCKS; b++) {
     bool found = false;
     for (int k = 0; k < s->bin_n[b]; k++)
-      if (s->bin[b][k] == tag) { found = true; break; }
+      if ((s->bin[b][k] & 0x0FFF) == tag) { found = true; break; }
     if (!found) s_fish_band_missing++;
   }
   s->nfish++;
@@ -1694,7 +1702,7 @@ void game_build(Snapshot *s, bool skip_hud) {
 
   memset(s->bin_n, 0, sizeof(s->bin_n));
   s->nfish = s->nbubble = s->nfood = s->nplant = s->npart = s->nripple = s->nspark = s->ntext = s->nbar = 0;
-  s->fspan_n = 0;
+  s->fpool_n = 0;
 
   // ---- 涟漪 ----
   for (int i = 0; i < MAX_RIPPLE; i++) {
@@ -1808,7 +1816,9 @@ void game_build(Snapshot *s, bool skip_hud) {
       const int yy = (int)clampf(sp->y, 0, SCR_H - 1);
       o->c = sp->kind == 1 ? lerp565(sp->c, s->rowcol[yy], (int)((1.0f - fminf(1.0f, sp->life)) * 220.0f))
                            : sp->c;
-      bin_add(s, o->y - 8 * sp->sz, o->y + 8 * sp->sz, P_SPARK, s->nspark);
+      const int ssz = sp->sz ? sp->sz : (sp->kind == 1 ? 1 : 2);
+      if (sp->kind == 1) bin_add(s, o->y, o->y + 6 * ssz - 1, P_SPARK, s->nspark);
+      else bin_add(s, o->y - ssz, o->y + ssz, P_SPARK, s->nspark);
       s->nspark++;
     }
   }
@@ -1823,9 +1833,13 @@ void game_build(Snapshot *s, bool skip_hud) {
   }
 
   // ---- HUD ----
-  // HUD 全部落在 ISR 直接拷缓存的条带里（0..47 / 608..639）：签名没变时 ISR 照旧拷缓存，
-  // 不用在快照里生成 HUD 图元；只有要重画缓存的那一帧才需要。
-  if (skip_hud) return;
+  // 设置面板整行不透明：打开时通知 ISR 跳过 SET_Y0..BOT_HUD_Y 之间的底图和底层图元，
+  // ISR 先铺满 cover_col 再画面板自己的条/字。面板画在实时绘制区（444..596），
+  // 打开时每帧都要生成，否则会一帧有一帧没地闪。
+  s->cover_y0 = s_settings ? SET_Y0 : 0;
+  s->cover_y1 = s_settings ? BOT_HUD_Y : 0;
+  s->cover_col = COL_PANEL;
+  if (skip_hud && !s_settings) return;
   if (!s_hud) {
     text_put(s, 240, 26, COL_GOLD, 1, s_msg_t > 0 ? s_msg : "", true);
     for (int i = 0; i < 13; i++) text_put(s, 0, 0, 0, 1, "", false);
@@ -1855,8 +1869,7 @@ void game_build(Snapshot *s, bool skip_hud) {
   text_put(s, 384, 2, COL_GOLD, 1, buf, false);
   for (int i = 0; i < 4; i++) text_put(s, i * 120 + 60, 612, COL_LABEL, 1, BTN_LABEL[i], true);
 
-  if (s_settings) {  // 设置面板盖住缸底，按钮栏留着好收面板
-    bar_put(s, 0, SET_Y0, 480, BOT_HUD_Y - SET_Y0, 100, COL_PANEL, COL_PANEL);
+  if (s_settings) {  // 设置面板盖住缸底，按钮栏留着好收面板；整块底色由 ISR 按 cover 区间铺
     text_put(s, 16, SET_Y0 + SET_TXT_DY, COL_LABEL, 2, "亮度", false);
     bar_put(s, SET_SL_X0, SET_Y0 + (SET_ROW2 - SET_Y0 - SET_SL_H) / 2, SET_SL_X1 - SET_SL_X0,
             SET_SL_H, (s_bright - BRIGHT_MIN) * 100 / (BRIGHT_MAX - BRIGHT_MIN), COL_BTN_HI, COL_BTN);

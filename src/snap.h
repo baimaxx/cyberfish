@@ -10,17 +10,28 @@
 #define NBLOCKS (SCR_H / BB_LINES)
 
 #define MAX_FISH 12
-// 同时存活的鱼上限。存盘槽位有 12 个，但鱼全挤在同一块 16 行里时单块 ISR 会超 DMA 窗口，
+// 同时存活的鱼上限。存盘槽位有 12 个，但鱼全挤在同一片区域时单块 ISR 会顶穿 DMA 窗口，
 // 画面就会撕成横条，所以孵化到这里就停。
 #define MAX_ALIVE 5
 #define SPINE_N 10
 // 鱼身每行的几何在主循环里就算好，ISR 只按表填色：单块里挤进几条鱼时不再超 DMA 窗口。
-// FISH_ROWS 要盖住体长上限 200px 的鱼竖着游时的包围盒（体长 + 尾鳍约 260 行）。
-#define FISH_ROWS 320
-#define FISH_SPANS_MAX 64
-// 一帧里所有鱼共用的段池。实测最坏情况（8 条 150px 的鱼全都近竖直）约 7750 段，
-// 9216 留约 16% 余量。池子再开大内部 RAM 就分不出 HUD 缓存。
-#define FISH_SPAN_POOL 9216
+// FISH_ROWS 要盖住体长上限 75px 的鱼竖着游时的包围盒（实测最坏约 100 行）。
+#define FISH_ROWS 160
+// 一帧里所有鱼共用的 32 位像素池（每个快照一份）。主循环直接把鱼身各行画成最终像素，
+// 每行存：行头（光晕段 + 色块数）+ 若干不透明色块（段头 x0|w，后跟紧凑的 16 位像素对）。
+// 5 条 75px 的鱼挤在底部时实测峰值约 5100 字，5632 留约 10% 余量（池子占两份快照，
+// 再大 LCD 的 bounce buffer 就分不到内部 RAM 了，实测 6144 会让显示初始化失败）。
+#define FISH_POOL_WORDS 5632
+// 行头字：xg(0..8) | wl(9..12) | xs(13..21) | wr(22..25) | n_runs(26..29)
+// 光晕左右两段（加亮，坐标已裁到屏内），wl/wr 为 0 表示没有；n_runs 是不透明色块数。
+#define FROW_XG(h) ((int)((h) & 0x1FF))
+#define FROW_WL(h) ((int)(((h) >> 9) & 15))
+#define FROW_XS(h) ((int)(((h) >> 13) & 0x1FF))
+#define FROW_WR(h) ((int)(((h) >> 22) & 15))
+#define FROW_NR(h) ((int)(((h) >> 26) & 15))
+// 色块头：x0(0..8) | w(9..17) | last(18)；后面紧跟 ceil(w/2) 个字的像素
+#define FBLK_X0(h) ((int)((h) & 0x1FF))
+#define FBLK_W(h) ((int)(((h) >> 9) & 0x1FF))
 // 调色板下标：0..SPINE_N-1 是各节颜色，后面是描边/高光/光晕/眼/鳍
 enum {
   FP_DISC = 0,
@@ -45,7 +56,7 @@ enum {
 #define MAX_BAR 12
 #define MAX_RAYS 5
 #define NLEVEL 12
-#define BIN_CAP 60
+#define BIN_CAP 96
 #define SURF_N (SCR_W / 2)
 // 水面波纹最多覆盖的行数（晃动时波幅约 ±16px）和每行的色段数。
 // 按实际波形穷举相位：最多 34 行、单行最多 27 段；留点余量取 38 / 32。
@@ -87,39 +98,34 @@ struct FishSnap {
   int32_t fin_dx[3][3];              // 每条边的 dx/dy（16.16）
   int16_t ex, ey;
   uint8_t er;
-  uint16_t rows;                     // 烘出来的行数；0 = 这一帧不画（段池放不下）
+  uint16_t rows;                     // 烘出来的行数；0 = 这一帧不画（像素池放不下）
   uint16_t pal[FP_PAL];
-  uint16_t row_off[FISH_ROWS + 1];   // 第 r 行的段在段池里的起点
+  uint16_t row_off[FISH_ROWS + 1];   // 第 r 行的行头在像素池里的字下标
 };
-
-// 一段已经裁好屏幕边界的同色像素，打包进 32 位：x0(9 位) | w(9 位) << 9 | c(8 位) << 18。
-// 屏幕宽 480，x0 和 w 各 9 位就够；c 的最高位 = 加亮（光晕），其余是调色板下标。
-// 池子要开两份（双缓冲），压进 4 字节能省一半内存。
-typedef uint32_t FishSpan;
-#define SPAN_X0(v) ((int)((v) & 0x1FF))
-#define SPAN_W(v) ((int)(((v) >> 9) & 0x1FF))
-#define SPAN_C(v) ((int)(((v) >> 18) & 0xFF))
-static inline FishSpan span_make(int x0, int w, int c) {
-  return (uint32_t)x0 | ((uint32_t)w << 9) | ((uint32_t)c << 18);
-}
 
 // 水草每行的轮廓/高光并集同样在主循环里算好：沙底十株水草挤在一块时这是最贵的一项。
 // 最高的水草 118px，加上两端圆盘和光晕不到 160 行。
 #define PLANT_ROWS 160
 
-// 一行水草的上下界打包成一个 32 位字，ISR 一次读出来再拆，省得四个数组各算一遍地址
-struct PlantRow {
-  uint8_t bx0, bx1;  // 轮廓并集；bx0 > bx1 = 这行没有
-  uint8_t hx0, hx1;  // 高光并集；hx0 > hx1 = 这行没有
-};
+// 水草每行在主循环里裁好屏内坐标，拼成一个 32 位字，ISR 一次读出来直接填：
+//   bx0(0..8) | bw(9..14) | hx0_rel(15..18) | hw(19..24) | lw(25..26) | rw(27..28)
+//   | rl(29) | rr(30)
+// bw = 0 这行没有；hw = 0 没高光，hx0_rel 是高光起点相对 bx0 的偏移；lw/rw 是左右光晕宽度；
+// rl/rr = 原始左右端点在屏内、要描边（被屏幕边缘裁掉的那端不描边）。
+// 实测上限：普通水草 bw 17 / hw 5 / rel 9，石头 bw 59 / hw 51 / rel 7，都装得下。
+#define PROW_BX0(v) ((int)((v) & 0x1FF))
+#define PROW_BW(v) ((int)(((v) >> 9) & 63))
+#define PROW_HX0(v) ((int)(((v) >> 15) & 15))
+#define PROW_HW(v) ((int)(((v) >> 19) & 63))
+#define PROW_LW(v) ((int)(((v) >> 25) & 3))
+#define PROW_RW(v) ((int)(((v) >> 27) & 3))
+#define PROW_RL(v) ((int)(((v) >> 29) & 1))
+#define PROW_RR(v) ((int)(((v) >> 30) & 1))
 
 struct PlantSnap {
-  int16_t sx[PLANT_SEG], sy[PLANT_SEG];
-  uint8_t sr[PLANT_SEG];
-  PlantRow row[PLANT_ROWS];
+  uint32_t row[PLANT_ROWS];
   uint16_t crim, cbody, chi, cglow;
   int16_t y0, y1;
-  int16_t xbase;                          // row[] 里的偏移都相对它
   uint8_t glow, rows;
 };
 
@@ -194,12 +200,15 @@ struct Snapshot {
   uint8_t gain_blk[NBLOCKS]; // 每块光柱增益 0..255
   uint16_t raycol;
   uint8_t scan;              // 扫描线压暗（0=关）
+  // 设置面板整行不透明的行区间 [cover_y0, cover_y1)：ISR 这几行跳过底图和被盖住的图元，
+  // 先铺满 cover_col，再画面板自己的条/字。0/0 = 没有覆盖。
+  uint16_t cover_y0, cover_y1, cover_col;
 
   // ---- 图元 ----
   uint8_t nfish, nbubble, nfood, nplant, npart, nripple, nspark, ntext, nbar;
   FishSnap fish[MAX_ALIVE];
-  uint16_t fspan_n;                    // 段池已用段数，每帧从 0 开始
-  FishSpan fspan[FISH_SPAN_POOL];
+  uint16_t fpool_n;                    // 像素池已用字数，每帧从 0 开始
+  uint32_t fpool[FISH_POOL_WORDS];
   PlantSnap plant[MAX_PLANT];
   BubbleSnap bubble[MAX_BUBBLE];
   FoodSnap food[MAX_FOOD];
@@ -210,6 +219,11 @@ struct Snapshot {
   BarSnap bar[MAX_BAR];
 
   // ---- 分桶：每个 16 行块一张图元表，避免每行扫全部图元 ----
+  // 条目 = idx(0..7) | type(8..11) | 4 位行组掩码(12..15)：块内 16 行分成 4 组、每组 4 行，
+  // 掩码位 1 = 图元在这 4 行里有内容。ISR 先看掩码，不相干的行直接跳过，不调用图元函数。
   uint8_t bin_n[NBLOCKS];
   uint16_t bin[NBLOCKS][BIN_CAP];
 };
+#define BIN_IDX(e) ((int)((e) & 0xFF))
+#define BIN_TYPE(e) ((int)(((e) >> 8) & 15))
+#define BIN_MASK(e) ((int)((e) >> 12))

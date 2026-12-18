@@ -64,14 +64,29 @@ fast_copy_iram:
     ee.ld.128.usar.ip q0, a3, 0
     rur.sar_byte a13
     bnez a13, .Lunaligned
-    /* 源和目的都 16 字节对齐 */
+    /* 源和目的都 16 字节对齐：4 路展开减少循环开销 */
     srli a5, a4, 4
     beqz a5, .Ltail
-.Lal_loop:
+    srli a6, a5, 2
+    beqz a6, .Lal_single
+.Lal_quad:
+    ee.vld.128.ip q0, a3, 16
+    ee.vst.128.ip q0, a2, 16
+    ee.vld.128.ip q1, a3, 16
+    ee.vst.128.ip q1, a2, 16
+    ee.vld.128.ip q0, a3, 16
+    ee.vst.128.ip q0, a2, 16
+    ee.vld.128.ip q1, a3, 16
+    ee.vst.128.ip q1, a2, 16
+    addi a6, a6, -1
+    bnez a6, .Lal_quad
+    extui a5, a5, 0, 2
+    beqz a5, .Ltail
+.Lal_single:
     ee.vld.128.ip q0, a3, 16
     ee.vst.128.ip q0, a2, 16
     addi a5, a5, -1
-    bnez a5, .Lal_loop
+    bnez a5, .Lal_single
     j .Ltail
 .Lunaligned:
     /* 源不对齐：每 16 字节一块，q0 里带着上一块，和下一块拼出对齐结果 */
