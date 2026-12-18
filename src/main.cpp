@@ -157,7 +157,7 @@ bool IRAM_ATTR render_bounce(void *buf, int pos_px, int len_bytes) {
   if (pos_px != s_expect_px) s_miss++;
   s_expect_px = pos_px + px_len;
 
-  render_rows((uint16_t *)buf, pos_px / SCR_W, len_bytes / (SCR_W * 2));
+  render_rows((uint16_t *)buf, pos_px / SCR_W, len_bytes / (SCR_W * 2), s_budget_cc);
 
   if (s_boot_n < BOOT_FR) {  // 开机诊断采样：每 8 像素取一个，只在头 300 帧做
     const uint16_t *p = (const uint16_t *)buf;
@@ -362,6 +362,20 @@ static void print_block_profile() {
 }
 
 // ---------------- 初始化 ----------------
+// 内存分配固定顺序（内部 RAM 紧，顺序不能改）：
+//   1 render_init      字形表/位图（内部 RAM）
+//   2 display_init     LCD 面板对象 + 2×bounce（内部 RAM，IDF 在驱动里分配）
+//   3 render_alloc_hud 顶/底 HUD 缓存（内部 RAM 76.8KB，必须排在 bounce 之后）
+//   4 render_alloc_bake 烘焙暂存（PSRAM）
+//   5 game_init        NVS + 存档暂存（PSRAM）
+//   6 touch/imu 初始化
+static void mem_log(const char *stage) {
+  Serial.printf("[mem] %-7s int_free=%u int_max=%u psram_free=%u\n", stage,
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+}
+
 void setup() {
   // 面板初始化这几百毫秒里背光引脚没人驱动，驱动芯片会在阈值附近随机亮灭，
   // 表现为开机闪屏。先把它压低，等有稳定画面了再渐亮。
@@ -383,8 +397,9 @@ void setup() {
   pinMode(PIN_BTN_BOOT, INPUT_PULLUP);  // BOOT 键：按一下切换静音/出声
   buzzer_init();
 
+  mem_log("boot");
   render_init();
-  game_init();
+  mem_log("glyphs");
 
   // LCD_CAM 只能把 240MHz 整数分频。面板官方时序行 548 / 场 668，11 分频 → 21.8MHz、
   // 59.7Hz，每个 32 行块的 DMA 窗口约 806us；10 分频 65.5Hz 窗口只有 730us，
@@ -393,11 +408,22 @@ void setup() {
     Serial.println("[lcd] init failed");
     return;
   }
+  mem_log("display");
   render_alloc_hud();
+  mem_log("hud");
   render_alloc_bake();
+  mem_log("bake");
+  game_init();
+  mem_log("game");
   if (!touch_init()) Serial.println("[touch] init failed");
   if (!imu_init()) Serial.println("[imu] QMI8658 init failed");
+  mem_log("io");
 
+  Serial.printf("[mem] plan: snapshot=%uB fpool=%uB hud=%uB bounce=%uB bake=%uB\n",
+                (unsigned)(2 * sizeof(Snapshot)), (unsigned)(2 * FISH_POOL_WORDS * 4),
+                (unsigned)((HUD_CACHE_Y1 + SCR_H - HUD_CACHE_Y2) * SCR_W * 2),
+                (unsigned)(2 * BOUNCE_LINES * SCR_W * 2),
+                (unsigned)(sizeof(int16_t) * (6 * FISH_ROWS + 4 * PLANT_ROWS)));
   Serial.printf("[lcd] pclk=%lu Hz  refresh=%lu Hz  internal_free=%u\n",
                 (unsigned long)display_actual_pclk(), (unsigned long)display_refresh_hz(),
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
@@ -638,7 +664,7 @@ void loop() {
       s_hold = true;
       delay(60);
       const uint32_t a = xthal_get_ccount();
-      for (int k = 0; k < 20; k++) render_rows(tb, row, BIN_LINES);
+      for (int k = 0; k < 20; k++) render_rows(tb, row, BIN_LINES, 0);
       const uint32_t c = xthal_get_ccount() - a;
       s_hold = false;
       Serial.printf("[t] rows%d-%d x20: %.0f us each\n", row, row + BIN_LINES - 1, c / 240.0f / 20.0f);
@@ -745,6 +771,14 @@ void loop() {
     lb.u("pollmax", (unsigned long)(s_poll_max / 240));
     lb.u("period", (unsigned long)(s_period_n ? s_period_sum / s_period_n : 0));
     lb.u("fishhole", (unsigned long)render_fish_hole());
+    {
+      uint32_t dg[4];
+      render_deg_counts(dg);
+      lb.u("deg_spark", (unsigned long)dg[0]);
+      lb.u("deg_ripple", (unsigned long)dg[1]);
+      lb.u("deg_glow", (unsigned long)dg[2]);
+      lb.u("deg_part", (unsigned long)dg[3]);
+    }
     lb.u("rowblk", (unsigned long)render_bake_peak());
     lb.u("rowblk_cap", 15);
     lb.f("tod", game_tod(), 3);

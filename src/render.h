@@ -12,7 +12,8 @@ void render_commit();
 
 // ISR
 void render_frame_start();
-void render_rows(uint16_t *dst, int y0, int rows);
+// budget_cc > 0 时按本次回调剩余预算分级跳过装饰（0 = 不降级，调试用）
+void render_rows(uint16_t *dst, int y0, int rows, uint32_t budget_cc);
 
 // 主循环：把上下 HUD 条带重画进缓存（ISR 之后只 memcpy 这两段）。
 // 传进来的必须是刚提交的那块快照，别传 s_cur。
@@ -34,6 +35,8 @@ uint32_t render_fish_skip_rows();  // 鱼因为包围盒超过 FISH_ROWS 被跳�
 uint32_t render_fish_skip_pool();  // 鱼因为像素池放不下被跳过的次数
 uint32_t render_bake_peak();       // 一条鱼一行里最多有多少个不透明色块
 uint32_t render_fish_hole();       // 鱼身上下都有段、中间却空掉的行数
+// 预算降级跳过的行/图元次数：[0]=P_SPARK [1]=P_RIPPLE [2]=外层光晕 [3]=P_PART/P_BUBBLE
+void render_deg_counts(uint32_t *out);
 void render_hole_print();         // 打印头几条空行的现场
 void render_span_print(const Snapshot *s);  // 打印第一条鱼的半径/调色板/中间那行的色块
 const Snapshot *render_cur_snapshot();   // 调试用：ISR 当前正在显示的那块快照

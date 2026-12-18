@@ -96,6 +96,9 @@ static uint32_t s_fish_skip_rows = 0;   // 鱼因为包围盒超过 FISH_ROWS �
 static uint32_t s_fish_skip_pool = 0;   // 鱼因为像素池放不下被跳过的次数
 static uint32_t s_bake_peak = 0;        // 一条鱼一行里最多有多少个不透明色块
 static uint32_t s_fish_hole = 0;        // 鱼身上下都有段、中间却空掉的行数
+// 预算降级：一个 bounce 回调内按已花周期分级跳装饰，顺序 P_SPARK → P_RIPPLE → 外层光晕
+// → P_PART/P_BUBBLE；鱼身、水草、沙底、食物和 UI 永远不跳。只记实际跳过次数。
+static uint32_t s_deg[4] = {0, 0, 0, 0};
 // 记下头几条空行的现场：哪条鱼、第几行、这条鱼一共多少行、包围盒从哪行起，外加脊线首尾
 #define HOLE_LOG 12
 static int s_hole_n = 0;
@@ -631,7 +634,7 @@ static inline __attribute__((always_inline)) void IRAM_ATTR copy_pix_run(uint16_
 
 // ---------------- 各类图元的某一行 ----------------
 static void __attribute__((noinline)) IRAM_ATTR fish_row(uint16_t *row, int y, const FishSnap *f,
-                                                         const uint32_t *pool) {
+                                                         const uint32_t *pool, bool skip_glow) {
   const int r = y - f->y0;
   if ((unsigned)r >= (unsigned)f->rows) return;
   const uint32_t *p = pool + f->row_off[r];
@@ -640,14 +643,18 @@ static void __attribute__((noinline)) IRAM_ATTR fish_row(uint16_t *row, int y, c
   const int wl = FROW_WL(h);
   const int wr = FROW_WR(h);
   if (wl | wr) {  // 光晕先加亮（在鱼身下面），坐标烘的时候已经裁到屏内
-    const uint16_t c = f->pal[FP_GLOW];
-    if (wl) {
-      const int x = FROW_XG(h);
-      add_span_fn(row, x, x + wl - 1, c);
-    }
-    if (wr) {
-      const int x = FROW_XS(h);
-      add_span_fn(row, x, x + wr - 1, c);
+    if (skip_glow) {
+      s_deg[2]++;
+    } else {
+      const uint16_t c = f->pal[FP_GLOW];
+      if (wl) {
+        const int x = FROW_XG(h);
+        add_span_fn(row, x, x + wl - 1, c);
+      }
+      if (wr) {
+        const int x = FROW_XS(h);
+        add_span_fn(row, x, x + wr - 1, c);
+      }
     }
   }
   for (int k = 0; k < nr; k++) {
@@ -751,7 +758,8 @@ int render_bake_plant(PlantSnap *o, const int16_t *sx, const int16_t *sy, const 
 
 // 单独成函数（不内联进 render_rows）：行处理逻辑在独立函数里指针能留在寄存器，
 // 内联进巨大的 draw_line 时编译器会反复用乘法重算 PlantSnap 基址、大量溢出。
-static void __attribute__((noinline)) IRAM_ATTR plant_row(uint16_t *row, int y, const PlantSnap *p) {
+static void __attribute__((noinline)) IRAM_ATTR plant_row(uint16_t *row, int y, const PlantSnap *p,
+                                                          bool skip_glow) {
   const int r = y - p->y0;
   if ((unsigned)r >= (unsigned)p->rows) return;
   const uint32_t v = p->row[r];
@@ -760,7 +768,10 @@ static void __attribute__((noinline)) IRAM_ATTR plant_row(uint16_t *row, int y, 
   const int bx0 = PROW_BX0(v);
   const int lw = PROW_LW(v);
   const int rw = PROW_RW(v);
-  if (lw | rw) add_rims(row, bx0 - lw, lw, bx0 + bw, rw, p->cglow);
+  if (lw | rw) {
+    if (skip_glow) s_deg[2]++;
+    else add_rims(row, bx0 - lw, lw, bx0 + bw, rw, p->cglow);
+  }
   fill_pre(row, bx0, bw, p->cbody);
   // 描边只占两端各一个像素，直接盖，不用再铺一遍；被屏幕边缘裁掉的那端不描
   if (PROW_RL(v)) put_px_in(row, bx0, p->crim);
@@ -1016,7 +1027,7 @@ static inline void IRAM_ATTR copy_bg(uint16_t *row, const uint16_t *ref, int sh)
   fast_copy_iram(row + sh, ref, (SCR_W - sh) * 2);
 }
 
-static void IRAM_ATTR draw_line(uint16_t *row, int y, const Snapshot *s) {
+static void IRAM_ATTR draw_line(uint16_t *row, int y, const Snapshot *s, uint8_t tier) {
   // 设置面板整行不透明：这几行的底图和被盖住的底层图元都不用画，省下的时间留给面板自己的条/字
   const bool covered = y >= (int)s->cover_y0 && y < (int)s->cover_y1;
   if (!covered) {
@@ -1050,10 +1061,24 @@ static void IRAM_ATTR draw_line(uint16_t *row, int y, const Snapshot *s) {
     const int idx = BIN_IDX(e);
     const int type = BIN_TYPE(e);
     if (covered && type < P_BAR) continue;  // 被面板整行盖住
+    if (tier) {  // 预算降级：从低到高依次跳过装饰，核心图元不动
+      if (tier >= 1 && type == P_SPARK) {
+        s_deg[0]++;
+        continue;
+      }
+      if (tier >= 2 && type == P_RIPPLE) {
+        s_deg[1]++;
+        continue;
+      }
+      if (tier >= 4 && (type == P_PART || type == P_BUBBLE)) {
+        s_deg[3]++;
+        continue;
+      }
+    }
     switch (type) {
       case P_RIPPLE: ripple_row(row, y, &s->ripple[idx]); break;
       case P_SAND: sand_row(row, y, s); break;
-      case P_PLANT: plant_row(row, y, &s->plant[idx]); break;
+      case P_PLANT: plant_row(row, y, &s->plant[idx], tier >= 3); break;
       case P_PART: {
         const PartSnap *p = &s->part[idx];
         if (y >= p->y && y <= p->y + p->sz) part_row(row, y, p);
@@ -1066,7 +1091,7 @@ static void IRAM_ATTR draw_line(uint16_t *row, int y, const Snapshot *s) {
         if (dy <= b->r) bubble_row(row, y, b);
         break;
       }
-      case P_FISH: fish_row(row, y, &s->fish[idx], s->fpool); break;
+      case P_FISH: fish_row(row, y, &s->fish[idx], s->fpool, tier >= 3); break;
       case P_FOOD: {
         const FoodSnap *f = &s->food[idx];
         int dy = y - f->y;
@@ -1103,10 +1128,18 @@ static inline void IRAM_ATTR cp_ai_leave(uint32_t old) {
 }
 
 // ---------------- 对外接口 ----------------
-void IRAM_ATTR render_rows(uint16_t *dst, int y0, int rows) {
+void IRAM_ATTR render_rows(uint16_t *dst, int y0, int rows, uint32_t budget_cc) {
   const uint32_t t_all = rdcc();
   const Snapshot *s = s_cur;
   const uint32_t cpen = cp_ai_enter();
+  // 预算降级：把本回调 75% 的预算按行均摊，只看「画行」已花时间（建块耗时先扣掉），
+  // 剩下的 25% 留给建块和单行 overshoot。画行耗时超过当前进度允许值时，按超出量逐级
+  // 跳装饰（P_SPARK → P_RIPPLE → 外层光晕 → P_PART/P_BUBBLE）。正常块远低于进度线。
+  const uint32_t deg_row_budget = budget_cc ? (budget_cc * 75u / 100u) / (uint32_t)rows : 0;
+  const uint32_t deg_step1 = budget_cc * 3u / 100u;
+  const uint32_t deg_step2 = budget_cc * 4u / 100u;
+  const uint32_t deg_step3 = budget_cc * 5u / 100u;
+  const uint32_t deg_step4 = budget_cc * 6u / 100u;
   if (s_hud_ok) {  // HUD 条带已经在主循环画好，整段拷过去
     if (y0 + rows <= HUD_CACHE_Y1) {
       if (s_hud_writing) s_hud_race++;
@@ -1128,6 +1161,7 @@ void IRAM_ATTR render_rows(uint16_t *dst, int y0, int rows) {
     }
   }
   int cur_blk = -1, cur_bg = -1;
+  uint32_t build_cc = 0;
   for (int r = 0; r < rows; r++) {
     const int y = y0 + r;
     if (s_hud_ok && (y < HUD_CACHE_Y1 || y >= HUD_CACHE_Y2)) {  // 跨进 HUD 条带的那几行
@@ -1143,7 +1177,9 @@ void IRAM_ATTR render_rows(uint16_t *dst, int y0, int rows) {
     if (blk != cur_blk) {  // 回调给的行数不一定是整块，跨块要重建光柱剖面
       const uint32_t t_b = rdcc();
       build_block(s, y);
-      s_prof[0] += rdcc() - t_b;
+      const uint32_t d_b = rdcc() - t_b;
+      s_prof[0] += d_b;
+      build_cc += d_b;
       cur_blk = blk;
       cur_bg = -1;
     }
@@ -1151,10 +1187,24 @@ void IRAM_ATTR render_rows(uint16_t *dst, int y0, int rows) {
     if (m != cur_bg) {  // 同一块里跨了 HUD / 水体 / 沙底的分界
       const uint32_t t_bg = rdcc();
       build_block_bg(s, blk, m, y);
-      s_prof[1] += rdcc() - t_bg;
+      const uint32_t d_bg = rdcc() - t_bg;
+      s_prof[1] += d_bg;
+      build_cc += d_bg;
       cur_bg = m;
     }
-    draw_line(dst + (size_t)r * SCR_W, y, s);
+    uint8_t tier = 0;
+    if (budget_cc) {
+      const uint32_t work = (rdcc() - t_all) - build_cc;
+      const uint32_t allow = deg_row_budget * (uint32_t)r;
+      if (work > allow) {
+        const uint32_t over = work - allow;
+        if (over > deg_step4) tier = 4;
+        else if (over > deg_step3) tier = 3;
+        else if (over > deg_step2) tier = 2;
+        else if (over > deg_step1) tier = 1;
+      }
+    }
+    draw_line(dst + (size_t)r * SCR_W, y, s, tier);
   }
   s_prof[14] += rdcc() - t_all;
   cp_ai_leave(cpen);
@@ -1233,6 +1283,9 @@ uint32_t render_fish_skip_rows() { return s_fish_skip_rows; }
 uint32_t render_fish_skip_pool() { return s_fish_skip_pool; }
 uint32_t render_bake_peak() { return s_bake_peak; }
 uint32_t render_fish_hole() { return s_fish_hole; }
+void render_deg_counts(uint32_t *out) {
+  for (int i = 0; i < 4; i++) out[i] = s_deg[i];
+}
 void render_span_print(const Snapshot *s) {
   if (!s->nfish) {
     Serial.println("[span] 没有鱼");
@@ -1420,6 +1473,7 @@ void render_alloc_hud() {
 void render_alloc_bake() {
   s_bake_buf = (int16_t *)heap_caps_malloc(sizeof(int16_t) * (6 * FISH_ROWS + 4 * PLANT_ROWS),
                                            MALLOC_CAP_SPIRAM);
+  if (!s_bake_buf) Serial.println("[render] 烘焙暂存没拿到 PSRAM");
 }
 
 // 文本工具（主循环用） ----------------

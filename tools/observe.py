@@ -5,7 +5,8 @@
   python tools/observe.py [--port COM4] [--secs 1800] [--poll 1] [--burst 20]
 
 每 --poll 秒发一次 'p'：over/miss/bad/ovf/hudrace/fishband/fishhud/fishskip/
-fishskip_pool/fishhole 任一项非 0，或 fps 不在 45..70，都记为异常。
+fishskip_pool/fishhole 和预算降级计数 deg_spark/deg_ripple/deg_glow/deg_part
+任一项非 0，或 fps 不在 45..70，都记为异常。
 每 --burst 秒用 I/J 抓 4 连帧：相邻帧某 16 行块变化超过 40%，或出现
 「第 1、3 帧一样、中间帧不同」的回闪像素超过 5%，记为差分异常。
 退出码 0 = 全程无异常且确实观测过。
@@ -20,7 +21,8 @@ import serial
 
 KV_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(-?[0-9]+(?:\.[0-9]+)?)")
 ZERO_KEYS = ["over", "miss", "bad", "ovf", "hudrace", "fishband", "fishhud",
-             "fishskip", "fishskip_pool", "fishhole"]
+             "fishskip", "fishskip_pool", "fishhole",
+             "deg_spark", "deg_ripple", "deg_glow", "deg_part"]
 BURST_BLK_MAX = 0.40
 BURST_REV_MAX = 0.05
 

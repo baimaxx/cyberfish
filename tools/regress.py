@@ -24,10 +24,12 @@ REQUIRED_LB = [
     "t", "fps", "isr", "cpf", "max", "lat", "lat_px0", "lat_px1", "blk0", "over", "miss", "bad",
     "fish", "heap", "ovf", "fpool", "fpool_cap", "hudrace", "hudempty", "hudms", "fishskip",
     "fishskip_pool", "fishband", "fishhud", "sideflip", "straddle", "loopavg", "loopmax",
-    "pollavg", "pollmax", "period", "fishhole", "rowblk", "rowblk_cap", "tod", "night",
+    "pollavg", "pollmax", "period", "fishhole", "deg_spark", "deg_ripple", "deg_glow",
+    "deg_part", "rowblk", "rowblk_cap", "tod", "night",
 ]
 ZERO_KEYS = ["over", "miss", "bad", "ovf", "hudrace", "fishband", "fishhud",
              "fishskip", "fishskip_pool", "fishhole"]
+DEG_KEYS = ["deg_spark", "deg_ripple", "deg_glow", "deg_part"]
 
 
 def parse_kv(line):
@@ -117,7 +119,7 @@ class Rig:
         self.worst_lb_max = max(self.worst_lb_max, lb.get("max", 0))
         return ok and len(self.failures) == before
 
-    def sample(self, label, blocks=True):
+    def sample(self, label, blocks=True, allow_deg=False):
         """发 'p' 收 [lb]/[pf] 并断言；发 'g' 收 [blk] 并断言 over==0。"""
         self.drain()
         self.write(b"p")
@@ -128,6 +130,12 @@ class Rig:
             return None
         lb = parse_kv(lb_txt)
         ok = self.check_lb(label, lb)
+        if not allow_deg:
+            for k in DEG_KEYS:
+                v = int(lb.get(k, 0))
+                if v:
+                    self.fail("%s: %s=%d（正常操作不应触发预算降级）" % (label, k, v))
+                    ok = False
         worst_y, worst_us = None, 0.0
         if blocks:
             self.drain()
@@ -147,9 +155,10 @@ class Rig:
                 self.worst_blk = (worst_y, worst_us)
         tag = "[ok]" if ok else "[FAIL]"
         hole = int(lb.get("fishhole", 0))
-        print("%s %-14s over=%d miss=%d bad=%d fps=%.1f max=%.0fus worst_blk=%s:%dus hole=%d" %
+        deg = sum(int(lb.get(k, 0)) for k in DEG_KEYS)
+        print("%s %-14s over=%d miss=%d bad=%d fps=%.1f max=%.0fus worst_blk=%s:%dus hole=%d deg=%d" %
               (tag, label, int(lb.get("over", 0)), int(lb.get("miss", 0)), int(lb.get("bad", 0)),
-               lb.get("fps", 0), lb.get("max", 0), worst_y, int(worst_us), hole))
+               lb.get("fps", 0), lb.get("max", 0), worst_y, int(worst_us), hole, deg))
         return lb
 
     # ---------------- 场景 ----------------
@@ -189,16 +198,16 @@ class Rig:
         """底部抢食压测（原 b20）：20 连点 ×2 轮，5 条 75px 鱼挤底部。"""
         self.write("K75\n")
         time.sleep(1.0)
-        self.sample("PRE")
+        self.sample("PRE", allow_deg=True)
         xs = (120, 240, 360)
         for rnd in (1, 2):
             for i in range(20):
                 self.write("T%d 500\n" % xs[i % 3])
                 time.sleep(0.25)
             time.sleep(0.4)
-            self.sample("BOT%d" % rnd)
+            self.sample("BOT%d" % rnd, allow_deg=True)
             time.sleep(2.0)
-            self.sample("BOT%dB" % rnd)
+            self.sample("BOT%dB" % rnd, allow_deg=True)
 
     def suite_probe(self, n=10):
         """连点后逐窗采样（原 probe_over）：连续 20 次点 y=500，跟踪后续超窗。"""
@@ -210,7 +219,7 @@ class Rig:
             time.sleep(0.25)
         for k in range(n):
             time.sleep(0.4)
-            self.sample("PROBE%d" % k, blocks=False)
+            self.sample("PROBE%d" % k, blocks=False, allow_deg=True)
 
     def capture_frame(self):
         self.drain()
