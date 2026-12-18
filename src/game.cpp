@@ -226,7 +226,7 @@ static const FishKind FISH_KINDS[] = {
     {"小丑鱼", rgb565(255, 118, 26), rgb565(240, 92, 16), rgb565(250, 250, 244),
      rgb565(60, 26, 10), rgb565(255, 190, 130),
      {rgb565(250, 110, 20), rgb565(255, 130, 40), rgb565(245, 105, 25)},
-     {0.95f, 1.00f, 0.80f, HOME_PLANT, 0.20f, 0.15f, 0.50f, 1.0f}},
+     {0.95f, 1.00f, 0.55f, HOME_PLANT, 0.20f, 0.15f, 0.50f, 1.0f}},
     // 黄金吊：通体明黄
     {"黄金吊", rgb565(252, 214, 32), rgb565(236, 186, 18), 0,
      rgb565(150, 110, 8), rgb565(255, 246, 170),
@@ -251,7 +251,7 @@ static const FishKind FISH_KINDS[] = {
     {"孔雀鱼", rgb565(168, 176, 168), rgb565(132, 148, 170), rgb565(60, 70, 84),
      rgb565(70, 78, 88), rgb565(226, 232, 236),
      {rgb565(255, 86, 52), rgb565(255, 150, 64), rgb565(214, 220, 228)},
-     {1.00f, 1.00f, 0.45f, HOME_PLANT, 0.35f, 0.10f, 0.50f, 1.0f}},
+     {1.00f, 1.00f, 0.30f, HOME_PLANT, 0.35f, 0.10f, 0.50f, 1.0f}},
     // 斗鱼：深红身、蓝紫鳍；圈地盘
     {"斗鱼", rgb565(206, 24, 48), rgb565(160, 12, 66), 0,
      rgb565(70, 6, 20), rgb565(255, 128, 150),
@@ -261,7 +261,7 @@ static const FishKind FISH_KINDS[] = {
     {"神仙鱼", rgb565(226, 230, 236), rgb565(204, 210, 220), rgb565(22, 24, 30),
      rgb565(90, 96, 106), rgb565(255, 255, 255),
      {rgb565(190, 196, 206), rgb565(40, 44, 54), rgb565(206, 212, 220)},
-     {0.90f, 0.95f, 0.40f, HOME_PLANT, 0.25f, 0.35f, 0.45f, 1.1f}},
+     {0.90f, 0.95f, 0.30f, HOME_PLANT, 0.25f, 0.35f, 0.45f, 1.1f}},
 };
 #define FISH_KIND_N ((int)(sizeof(FISH_KINDS) / sizeof(FISH_KINDS[0])))
 // ---- 数值平衡表：喂食 / 成长 / 饥饿 / 心情 / 金币 / 作息 ----
@@ -278,6 +278,11 @@ static const float HAPPY_COIN_WAIT_MIN = 16.0f;   // 高心情吐金币周期（
 static const float HAPPY_COIN_WAIT_MAX = 28.0f;
 static const float HAPPY_GROW_MUL = 1.25f;        // 高心情成长倍率
 static const float HAPPY_LO_SPEED = 0.55f;        // 低心情巡游速度倍率
+// 水草最高 118px：底层鱼和夜间鱼群都留在草尖上方，不钻进草丛
+static const float SAND_CRUISE_MIN = 135.0f;      // 锦鲤等底层鱼离沙面的高度
+static const float SAND_CRUISE_MAX = 160.0f;
+static const float NIGHT_ABOVE_SAND = 165.0f;     // 夜间目标带底边离沙高度
+static const float NIGHT_BAND_SPAN = 90.0f;       // 夜间目标带高度
 // 喂食：短按 1 颗；按住原地每 0.25 秒 1 颗；滑动每 24px 落 1 颗
 static const float FEED_HOLD_SECS = 0.25f;
 static const float FEED_STEP_PX = 24.0f;
@@ -855,10 +860,10 @@ static void fish_init_home(Fish *f) {
       if (s_plant[i].kind == 0) cand[n++] = i;
     const Plant *p = &s_plant[cand[esp_random() % n]];
     x = p->x + rnd(-14.0f, 14.0f);
-    y = render_sand_top((int)clampf(p->x, 0, SCR_W - 1)) - p->h * rnd(0.45f, 0.85f);
+    y = render_sand_top((int)clampf(p->x, 0, SCR_W - 1)) - p->h * rnd(1.0f, 1.2f);
   } else if (home == HOME_SAND) {
     x = rnd(60.0f, 420.0f);
-    y = render_sand_top((int)x) - rnd(22.0f, 36.0f);
+    y = render_sand_top((int)x) - rnd(SAND_CRUISE_MIN, SAND_CRUISE_MAX);
   } else if (home == HOME_CENTER) {
     x = rnd(150.0f, 330.0f);
     y = rnd(190.0f, 330.0f);
@@ -877,27 +882,6 @@ static void fish_set_state(Fish *f, uint8_t st) {
   f->state_t = 0;
 }
 
-// 低心情：躲到最近的水草边，慢慢挪
-static void fish_hide_target(Fish *f) {
-  int best = 0;
-  float best_d2 = 1e30f;
-  for (int i = 0; i < MAX_PLANT; i++) {
-    if (s_plant[i].kind != 0) continue;
-    const float dx = s_plant[i].x - f->x;
-    if (dx * dx < best_d2) {
-      best_d2 = dx * dx;
-      best = i;
-    }
-  }
-  const Plant *p = &s_plant[best];
-  const float side = f->x < p->x ? -1.0f : 1.0f;
-  const float st = render_sand_top((int)clampf(p->x, 0, SCR_W - 1));
-  f->tx = clampf(p->x + side * rnd(16.0f, 28.0f), 50.0f, 430.0f);
-  f->ty = clampf(st - rnd(28.0f, 52.0f), 90.0f, 495.0f);
-  f->target = FTARGET_HOME;
-  f->t_next = s_time + rnd(5, 10);
-}
-
 // 开始一次表演：锚定当前位置，时长和后续间隔受品种 show 倾向影响
 static void fish_begin_show(Fish *f) {
   const FishBehav *b = &FISH_KINDS[f->kind].bh;
@@ -908,12 +892,8 @@ static void fish_begin_show(Fish *f) {
   f->show_wait = rnd(HAPPY_SHOW_WAIT_MIN, HAPPY_SHOW_WAIT_MAX) * (1.3f - b->show);
 }
 
-// 空闲目标：低心情躲水草边；群游品种跟鱼群；贴沙底品种沿沙面；其余按品种概率去性格点或随机
+// 空闲目标：群游品种跟鱼群；底层品种沿底层开阔水域；其余按品种概率去性格点或随机
 static void fish_pick_idle_target(Fish *f) {
-  if (f->happy <= HAPPY_LO) {
-    fish_hide_target(f);
-    return;
-  }
   const FishBehav *b = &FISH_KINDS[f->kind].bh;
   if (b->school >= 0.5f) {  // 群游：目标取同类鱼群中心附近
     float cx = 0, cy = 0;
@@ -935,9 +915,9 @@ static void fish_pick_idle_target(Fish *f) {
       return;
     }
   }
-  if (b->home == HOME_SAND) {  // 贴沙底：一直在沙面上方来回
+  if (b->home == HOME_SAND) {  // 底层：在沙面上方开阔水层来回
     f->tx = rnd(60.0f, 420.0f);
-    f->ty = clampf(render_sand_top((int)f->tx) - rnd(22.0f, 36.0f), 90.0f, 495.0f);
+    f->ty = clampf(render_sand_top((int)f->tx) - rnd(SAND_CRUISE_MIN, SAND_CRUISE_MAX), 90.0f, 495.0f);
     f->target = FTARGET_HOME;
     f->t_next = s_time + rnd(5.0f, 10.0f);
     return;
@@ -1862,12 +1842,15 @@ static void update_fish(float dt, float night) {
                 fabsf(f->ty - f->y) < 34.0f)) {
       fish_pick_idle_target(f);
     }
-    // 夜间沉底：空闲时往沙底上方压，速度另由 night 系数放慢
+    // 夜间沉底：空闲时把目标收拢到水草上方的中下层开阔水域，速度另由 night 系数放慢
     if (night > 0.01f && !f->ghost && f->food < 0 && f->state == FSTATE_IDLE &&
         f->target != FTARGET_FINGER) {
-      const float low_y =
-          clampf(render_sand_top((int)clampf(f->tx, 0, SCR_W - 1)) - 46.0f, 90.0f, 492.0f);
-      if (f->ty < low_y) f->ty += (low_y - f->ty) * night;
+      const float floor_y =
+          clampf(render_sand_top((int)clampf(f->tx, 0, SCR_W - 1)) - NIGHT_ABOVE_SAND, 90.0f, 492.0f);
+      if (f->ty > floor_y)
+        f->ty += (floor_y - f->ty) * night;
+      else if (f->ty < floor_y - NIGHT_BAND_SPAN)
+        f->ty += (floor_y - NIGHT_BAND_SPAN - f->ty) * night * 0.5f;
     }
     if (f->state == FSTATE_SHOW) {
       f->show_fx_t -= dt;
