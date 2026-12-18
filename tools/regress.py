@@ -27,7 +27,7 @@ REQUIRED_LB = [
     "pollavg", "pollmax", "period", "fishhole", "rowblk", "rowblk_cap", "tod", "night",
 ]
 ZERO_KEYS = ["over", "miss", "bad", "ovf", "hudrace", "fishband", "fishhud",
-             "fishskip", "fishskip_pool"]  # fishhole 是已知偶发的诊断计数（留给 TODO#3 查），只报不卡
+             "fishskip", "fishskip_pool", "fishhole"]
 
 
 def parse_kv(line):
@@ -150,8 +150,6 @@ class Rig:
         print("%s %-14s over=%d miss=%d bad=%d fps=%.1f max=%.0fus worst_blk=%s:%dus hole=%d" %
               (tag, label, int(lb.get("over", 0)), int(lb.get("miss", 0)), int(lb.get("bad", 0)),
                lb.get("fps", 0), lb.get("max", 0), worst_y, int(worst_us), hole))
-        if hole > 0:
-            print("[warn] %s: fishhole=%d（已知偶发诊断项）" % (label, hole))
         return lb
 
     # ---------------- 场景 ----------------
@@ -239,6 +237,36 @@ class Rig:
         b = (a & 31).astype(np.uint16) * 255 // 31
         return np.stack([r, g, b], -1).astype(np.uint8)
 
+    def capture_burst(self, n=4):
+        """用 I/J 抓连续 n 帧（4 倍抽样）：ISR 边抄边照常刷新，主循环不被卡住。"""
+        self.drain()
+        self.write(b"I")
+        time.sleep(0.8)
+        self.write(b"J")
+        lines = self.lines_until(lambda t: t.startswith("[capn]"), 5.0)
+        if not any(t.startswith("[capn]") for t in lines):
+            raise RuntimeError("没收到 [capn]")
+        frames = []
+        for _ in range(n):
+            hdr_lines = self.lines_until(lambda t: t.startswith("[img]"), 5.0)
+            hdr = next((t for t in hdr_lines if t.startswith("[img]")), None)
+            if hdr is None:
+                raise RuntimeError("没收到 [img] 帧头")
+            parts = hdr.split()
+            w, h = int(parts[1]), int(parts[2])
+            need = w * h * 2
+            data = bytearray()
+            t0 = time.time()
+            while len(data) < need and time.time() - t0 < 15.0:
+                chunk = self.s.read(min(8192, need - len(data)))
+                if chunk:
+                    data += chunk
+            if len(data) < need:
+                raise RuntimeError("抓帧短读 %d/%d" % (len(data), need))
+            frames.append(np.frombuffer(bytes(data), dtype="<u2").reshape(h, w))
+            self.lines_until(lambda t: t.startswith("[imgend]"), 1.0)
+        return frames
+
     def suite_frame(self, dump_dir=None):
         """抓帧结构 sanity：非空、HUD 条带在、帧间差正常；不做金样比对（允许重基线）。"""
         f1 = self.capture_frame()
@@ -280,6 +308,27 @@ class Rig:
         if not (0.01 <= diff <= 30.0):
             self.fail("frame: 帧间差 %.3f 异常（静止或花屏）" % diff)
             ok = False
+        # 连续 4 帧帧间差：某块突然大变大变（撕裂/缺块），或某块像素「亮一帧又回去」（闪）
+        burst = self.capture_burst(4)
+        bh, bw = burst[0].shape
+        area = 16 * bw
+        worst_blk = 0
+        worst_rev = 0
+        for i in range(3):
+            d = burst[i] != burst[i + 1]
+            per = [int(d[y:y + 16].sum()) for y in range(0, bh, 16)]
+            worst_blk = max(worst_blk, max(per))
+        for i in range(2):
+            a, b, c = burst[i], burst[i + 1], burst[i + 2]
+            rev = (a == c) & (a != b)
+            per = [int(rev[y:y + 16].sum()) for y in range(0, bh, 16)]
+            worst_rev = max(worst_rev, max(per))
+        if worst_blk > area * 0.4:
+            self.fail("frame: 连帧块变化过大 %d/%d" % (worst_blk, area))
+            ok = False
+        if worst_rev > area * 0.05:
+            self.fail("frame: 连帧出现整块回闪 %d/%d" % (worst_rev, area))
+            ok = False
         if dump_dir:
             try:
                 from PIL import Image
@@ -288,8 +337,10 @@ class Rig:
                 Image.fromarray(f2).save(os.path.join(dump_dir, "regress_frame2.png"))
             except Exception as e:  # 没装 Pillow 不影响判定
                 print("[warn] 保存抓帧失败: %s" % e)
-        print("%s %-14s %dx%d mean=%.1f uniq=%d hudtop_bright=%d hudbot_bright=%d diff=%.3f" %
-              ("[ok]" if ok else "[FAIL]", "FRAME", w, h, mean, uniq, top_bright, bot_bright, diff))
+        print("%s %-14s %dx%d mean=%.1f uniq=%d hudtop_bright=%d hudbot_bright=%d diff=%.3f "
+              "burst_blk=%d/%d burst_rev=%d/%d" %
+              ("[ok]" if ok else "[FAIL]", "FRAME", w, h, mean, uniq, top_bright, bot_bright, diff,
+               worst_blk, area, worst_rev, area))
 
 
 def main():

@@ -57,29 +57,23 @@ def main():
         return
 
     for i, f in enumerate(frames):
+        h, w = f.shape
         rgb = np.stack([(f >> 11) & 31, (f >> 5) & 63, f & 31], axis=-1)
         rgb = np.stack([rgb[..., 0] * 255 // 31, rgb[..., 1] * 255 // 63, rgb[..., 2] * 255 // 31],
                        axis=-1).astype("uint8")
         Image.fromarray(rgb).save("sq%d.png" % i)
 
-    # 逐块比较相邻两帧：每块里有多少像素变了
-    print("\n相邻帧逐块变化像素数（每块 %d 行）：" % BLK)
+    # 逐块比较相邻两帧：采样帧 120x160，每 16 行采样行（64 屏幕行）一块
+    h, w = frames[0].shape
+    area = BLK * w
+    print("\n相邻帧逐块变化像素数（每块 %d 行，共 %d 像素）：" % (BLK, area))
     for i in range(len(frames) - 1):
         d = frames[i] != frames[i + 1]
-        per = [int(d[y:y + BLK].sum()) for y in range(0, H, BLK)]
+        per = [int(d[y:y + BLK].sum()) for y in range(0, h, BLK)]
         print("  f%d->f%d: %s" % (i, i + 1, " ".join("%d" % v for v in per)))
-        # 找出比上下邻居大得离谱的块
-        bad = []
-        for b in range(len(per)):
-            nb = [per[k] for k in (b - 1, b + 1) if 0 <= k < len(per)]
-            if not nb:
-                continue
-            ref = max(nb)
-            if per[b] > 2500 and per[b] > ref * 4:
-                bad.append((b, per[b], ref))
+        bad = ["块%d %d/%d" % (b, v, area) for b, v in enumerate(per) if v > area * 0.4]
         if bad:
-            print("    可疑块: " + ", ".join("块%d(行%d-%d) %d vs 邻居%d" % (b, b * BLK, b * BLK + BLK - 1, v, r)
-                                          for b, v, r in bad))
+            print("    可疑块: " + ", ".join(bad))
 
 
 if __name__ == "__main__":
