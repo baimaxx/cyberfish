@@ -3,10 +3,46 @@
 #include "exio.h"
 
 #include <Arduino.h>
-#include <driver/spi_master.h>
 #include <esp_heap_caps.h>
+#include <string.h>
+#include <driver/spi_master.h>
+#include <esp_intr_alloc.h>
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_rgb.h>
+#include <soc/interrupts.h>
+
+// 预编译的 IDF 没开 CONFIG_LCD_RGB_ISR_IRAM_SAFE，有三处后果，用链接期 --wrap 补齐：
+// 1. 驱动对象（esp_rgb_panel_t，352 字节）用 MALLOC_CAP_DEFAULT 分配，会落进 PSRAM；
+//    写/擦 flash 期间 cache 挂起，ISR 读它直接崩。小对象默认分配改走内部 RAM。
+// 2. LCD 和 GDMA 中断分配时没带 ESP_INTR_FLAG_IRAM，flash 操作期间会被屏蔽，
+//    DMA 断供就是条纹。给这两个中断补上 IRAM 标志。
+// 3. 驱动 ISR 每帧调 gdma_link_get_head_addr，IDF 把它放在 flash 里；
+//    它实际只返回 link 句柄 +8 处存的头地址，换成 IRAM 里的同语义实现。
+extern "C" void *__real_heap_caps_calloc(size_t n, size_t size, uint32_t caps);
+extern "C" void *__wrap_heap_caps_calloc(size_t n, size_t size, uint32_t caps) {
+  if (caps == MALLOC_CAP_DEFAULT && n * size <= 4096) {
+    void *p = __real_heap_caps_calloc(n, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (p) return p;
+  }
+  return __real_heap_caps_calloc(n, size, caps);
+}
+
+extern "C" void gdma_default_tx_isr(void *args);
+extern "C" esp_err_t __real_esp_intr_alloc_intrstatus(int source, int flags, uint32_t intrstatusreg,
+                                                      uint32_t intrstatusmask, intr_handler_t handler,
+                                                      void *arg, intr_handle_t *ret_handle);
+extern "C" esp_err_t __wrap_esp_intr_alloc_intrstatus(int source, int flags, uint32_t intrstatusreg,
+                                                      uint32_t intrstatusmask, intr_handler_t handler,
+                                                      void *arg, intr_handle_t *ret_handle) {
+  if (source == ETS_LCD_CAM_INTR_SOURCE || (void *)handler == (void *)&gdma_default_tx_isr)
+    flags |= ESP_INTR_FLAG_IRAM;
+  return __real_esp_intr_alloc_intrstatus(source, flags, intrstatusreg, intrstatusmask, handler, arg,
+                                          ret_handle);
+}
+
+extern "C" uint32_t IRAM_ATTR __wrap_gdma_link_get_head_addr(void *link) {
+  return link ? *(const uint32_t *)((const char *)link + 8) : 0;
+}
 
 esp_lcd_panel_handle_t panel_handle = nullptr;
 

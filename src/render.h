@@ -22,9 +22,9 @@ void render_alloc_hud();  // 分配 HUD 缓存（必须在 display_init 之后�
 uint32_t render_frame_count();
 int render_active_snapshot();      // 当前显示的是哪块快照（0/1），诊断用
 
-// ISR 正在填的像素位置。写 flash 会把非 IRAM 的中断屏蔽几十到几百微秒，
-// 屏幕中断一被推迟 DMA 就饿死出横线，所以写之前要等帧末的空档。
-extern volatile int32_t g_lcd_px;uint32_t render_bin_overflow();
+// ISR 当前正在填的像素位置（HUD 重画挑 ISR 不在 HUD 行的窗口用）
+extern volatile int32_t g_lcd_px;
+uint32_t render_bin_overflow();
 void render_bin_overflow_inc();   // 分桶满了：主循环调用，ISR 侧只累加计数
 uint32_t render_fpool_peak();     // 像素池峰值占用（字），读完清零
 uint32_t render_hud_race();      // ISR 在 HUD 重画期间拷过 HUD 缓存的次数

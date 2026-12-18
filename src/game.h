@@ -12,6 +12,7 @@ float game_tod();             // 一天里的时刻 0..1（调试用）
 float game_night();           // 夜色程度 0..1（调试用）
 void game_set_tod(float t);   // 跳到指定时刻（调试用）
 void game_toggle_mute();      // 串口调试用：切换静音
+void game_save_request();     // 事件触发保存：去抖 2 秒后落盘（连续操作合并成一次写）
 void game_save_now();         // 串口调试用：立刻存一次
 // 临时性能埋点：out[10] 主循环各段耗时（周期数），reset=true 读完清零
 void game_prof(uint32_t *out, bool reset);

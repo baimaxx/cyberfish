@@ -1,7 +1,6 @@
 // 赛博鱼缸：主循环 + ISR 供数 + 调试串口。
 #include <Arduino.h>
 #include <Wire.h>
-#include <esp_flash.h>
 #include <esp_heap_caps.h>
 #include <math.h>
 #include <stdio.h>
@@ -47,7 +46,7 @@ static volatile uint32_t s_prev_px = 0;
 static volatile uint32_t s_lat_max = 0;
 static volatile int32_t s_lat_px[2];  // 出现最大延迟的那次回调：上一次和这一次的 pos_px
 static volatile uint32_t s_blk0_gap_max = 0;  // 帧首那一块的入口间隔最大值（周期数）
-volatile int32_t g_lcd_px = 0;       // 写 flash 前要看它，等帧末空档
+volatile int32_t g_lcd_px = 0;       // ISR 当前供数位置
 
 // 抓帧：在 ISR 里把 bounce buffer 原样抄进 PSRAM，主循环再慢慢发串口。
 // 以前是 s_hold 暂停渲染再重画一遍——暂停期间 ISR 直接返回，DMA 拿到的是没填的旧缓冲，
@@ -94,7 +93,7 @@ static uint16_t s_boot_pub[BOOT_FR];            // 到这一帧为止主循环�
 static volatile uint32_t s_boot_n = 0;
 static volatile uint32_t s_pub_cnt = 0;
 
-// 供数回调：整条链路必须在 IRAM，flash 被占（比如写 NVS）时也不能卡
+// 供数回调：整条链路必须在 IRAM，写/擦 flash 期间也要照常供数
 bool IRAM_ATTR render_bounce(void *buf, int pos_px, int len_bytes) {
   if (s_hold) return false;
   const uint32_t t0 = xthal_get_ccount();
@@ -454,6 +453,9 @@ struct Diag {
 };
 char Diag::s_buf[1024];
 
+static bool save_stress = false;
+static uint32_t save_stress_due = 0;
+
 void loop() {
   {  // 主循环两次进来的间隔（自己量，不受串口打印阻塞影响）
     const uint32_t t = micros();
@@ -593,18 +595,10 @@ void loop() {
     else if (ch == 'Q') game_fish_states();  // 调试：打印每条鱼的状态
     else if (ch == 'W') game_save_now();  // 调试：立刻存一次
     else if (ch == 'E') game_save_erase();  // 调试：擦掉裸存档区
-    else if (ch == 'X') {  // 调试：测裸 flash 擦/写各要多久（spiffs 分区没用，拿来当靶子；避开开头 64KB 存档区）
-      static uint8_t tb[512];
-      memset(tb, 0xA5, sizeof(tb));
-      const uint32_t t0 = millis();
-      esp_flash_erase_region(esp_flash_default_chip, 0x700000, 4096);
-      const uint32_t t1 = millis();
-      esp_flash_write(esp_flash_default_chip, tb, 0x700000, 356);
-      const uint32_t t2 = millis();
-      esp_flash_write(esp_flash_default_chip, tb, 0x700000 + 512, 64);
-      const uint32_t t3 = millis();
-      Serial.printf("[flash] 擦4K=%lums 写356B=%lums 写64B=%lums\n", (unsigned long)(t1 - t0),
-                    (unsigned long)(t2 - t1), (unsigned long)(t3 - t2));
+    else if (ch == 'C') {  // 调试：存档压测开关（每 0.5s 存一次，8 次擦一个扇区）
+      save_stress = !save_stress;
+      save_stress_due = millis();
+      Serial.printf("[save] stress=%d\n", (int)save_stress);
     }
     else if (ch == 'Y') {  // 调试：把时刻跳到黄昏前 2 秒（0.55 开始黄昏，渐变 26 秒）
       game_set_tod(0.542f);
@@ -819,6 +813,11 @@ void loop() {
     last_over = s_over;
     last_miss = mi;
     last_bad = bf;
+  }
+
+  if (save_stress && (int32_t)(millis() - save_stress_due) >= 0) {
+    save_stress_due = millis() + 500;
+    game_save_now();
   }
 
   // 不能在这里 delay(1)：一次要睡掉十几毫秒，主循环就跟不上屏幕的 59.7Hz，

@@ -8,13 +8,14 @@
 #include <Arduino.h>
 #include <Preferences.h>
 #include <esp_flash.h>
+#include <esp_heap_caps.h>
 #include <esp_system.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <xtensa/core-macros.h>
 
-// 临时性能埋点：0=update_fish 1=update_world 2=update_stats 3=sv_step 4=game_update 总计
+// 临时性能埋点：0=update_fish 1=update_world 2=update_stats 3=存档落盘 4=game_update 总计
 // 5=game_build 里的 build_fish 6=build_plant 7=bake 调用本身 8=鱼几何 9=鱼配色
 static uint32_t s_gprof[10];
 void game_prof(uint32_t *out, bool reset) {
@@ -342,7 +343,6 @@ static uint8_t s_bright = 80;
 static bool s_mute = true;  // 默认静音，和出厂时一致
 static bool s_settings = false;
 static bool s_drag = false;  // 正在拖亮度滑块
-static bool s_ui_dirty = false;  // 亮度/静音改过了，等下一次 game_update 写进裸存档
 struct UiSave {
   uint8_t bright, mute;
 };
@@ -358,7 +358,7 @@ static bool ui_unpack(int32_t v) {
   s_mute = ((v >> 16) & 1) != 0;
   return true;
 }
-static void save_ui() { s_ui_dirty = true; }
+static void save_ui() { game_save_request(); }
 static void load_ui() {
   UiSave u;
   if (s_prefs.getBytes("ui", &u, sizeof(u)) != (int)sizeof(u)) return;
@@ -407,203 +407,245 @@ static void say(const char *m, float secs) {
 }
 
 // ---------------- 存档 ----------------
-// 布局不能改，改了老存档全错位。hue1/hue2 是旧版的随机色相，现在按品种配色，用不上了，
-// 留着占位；stripe 那个字节改存品种号；pad 存体型系数。
+// FishSave 字段布局固定，老存档迁移要用；hue1/hue2 是旧版的随机色相，现在按品种配色，
+// 留着占位；kind 存品种号；pad 存体型系数。
 struct FishSave {
   float hue1, hue2, growth, hunger, happy, depth;
   uint8_t alive, ghost, kind, pad;
 };
-struct Save {
+#define SAVE_MAGIC 0x43594653u
+#define SAVE_VER 2
+struct SaveHdr {
   uint32_t magic;
-  uint32_t seq;  // 序号最大的槽位是最新存档
-  int32_t coins, light;
+  uint16_t ver;
+  uint16_t bytes;  // 整条记录长度（含头）
+  uint32_t seq;
+  uint32_t crc;  // payload 的 CRC32
+};
+struct SaveData {
+  int32_t coins, light;  // light 打包了灯光/亮度/静音，见 ui_pack()
   float water, tod;
   FishSave f[MAX_FISH];
 };
-#define SAVE_MAGIC 0x43594653u
+struct SaveRec {
+  SaveHdr hdr;
+  SaveData d;
+};
+static_assert(sizeof(FishSave) == 28, "FishSave 布局变了，老存档迁移会错位");
+static_assert(sizeof(SaveRec) <= 512, "记录必须放进 512 字节槽位");
 
-// 存档写在裸 flash 上，不用 NVS。NVS 一次写 4–5ms、擦页 24–27ms，都超过帧末那 2.7ms 空档，
-// 写一次屏幕就撕一道横线；裸 flash 写 64 字节不到 1ms，所以切成小块，每块挑一个帧末空档写。
-// 区域用没被占用的 spiffs 分区开头 64KB，划成 128 个槽位：擦除只在槽位写满时做一次
-// （10 分钟存一次的话，21 小时才碰上）。
+// 存档写在裸 flash 上（未占用的 spiffs 分区开头 64KB：16 个 4KB 扇区 × 每扇区 8 个 512B 槽位）。
+// 槽位按顺序循环写；走到扇区边界遇到非空槽才擦掉这个扇区（只擦 4KB，里面全是更老的记录）。
+// 写/擦 flash 期间 cache 挂起，但屏幕中断是 IRAM 安全的（见 display.cpp），画面照常供数。
 #define SV_ADDR 0x610000u
 #define SV_REGION 0x10000u
 #define SV_SLOT 512u
-#define SV_CHUNK 64u
+#define SV_SECTOR 4096u
 #define SV_SLOTS (SV_REGION / SV_SLOT)
-static uint32_t s_sv_next = 0;
-static uint32_t s_sv_seq = 0;
+#define SV_SLOTS_PER_SECTOR (SV_SECTOR / SV_SLOT)
+static uint8_t *s_sv_buf = nullptr;  // 记录暂存放在 PSRAM，不占内部 RAM
+static uint32_t s_sv_next = 0;       // 下一次写哪个槽位
+static uint32_t s_sv_seq = 0;        // 已落盘的最大序号
 
-// 分块写状态：sv_begin() 先把当前状态抄进静态缓冲并挑好槽位；运行期由主循环里的 sv_step()
-// 每帧末空档写一块、不阻塞；开机阶段和调试命令走 sv_drain() 阻塞写完。
-static uint8_t s_sv_buf[SV_SLOT];
-static uint32_t s_sv_wr_addr = 0;   // 正在写的槽位地址；0 = 空闲
-static uint32_t s_sv_wr_off = 0;    // 已写到缓冲的偏移
-static bool s_sv_wr_inwin = false;  // 本帧的窗口已经写过一块
-static bool s_sv_wr_again = false;  // 写到一半又有人要存盘：写完这轮再存一份最新的
+// 事件驱动保存：改状态的操作调 game_save_request()，去抖 2 秒后落盘，
+// 连续操作合并成一次写；另有 10 分钟保底。
+#define SAVE_DEBOUNCE_MS 2000u
+static bool s_save_dirty = false;
+static uint32_t s_save_due_ms = 0;
 
-// 帧末窗口的起点：最后一个 32 行 bounce 块（整块都是底部 HUD 缓存行）的起始像素
-#define SV_SAFE_PX ((int32_t)(SCR_W * SCR_H) - BOUNCE_LINES * SCR_W)
-
-static void sv_begin();
-
-static void sv_after_chunk() {
-  s_sv_wr_off += SV_CHUNK;
-  if (s_sv_wr_off < SV_SLOT) return;
-  s_sv_wr_addr = 0;
-  if (s_sv_wr_again) {  // 另起一个槽位写：半写过的槽位不能重写（flash 只能把 1 写成 0）
-    s_sv_wr_again = false;
-    sv_begin();
-  }
+void game_save_request() {
+  s_save_dirty = true;
+  s_save_due_ms = millis() + SAVE_DEBOUNCE_MS;
 }
 
-static void sv_wait_window() {
-  // 写 flash 会把非 IRAM 的中断屏蔽，屏幕中断一被推迟，DMA 拿不到数据就是横线。
-  // 等到帧末再写：之后还有最后一块扫描加垂直消隐，约 2ms 级空档。
-  // 一块写完后，下一块必须等下一帧的帧末：先等 ISR 离开帧末窗口（新的一帧开始），
-  // 再等它走到最后两块。用 yield() 而不是 delay(1)——delay(1) 实际会睡十几到几十毫秒，
-  // 一觉睡过整个空档，几块就挤进同一个窗口，窗口一超就是横线。
-  if (!display_actual_pclk()) return;  // 屏幕还没开（开机存盘）：没东西可撕，直接写
+static uint32_t sv_crc32(const void *data, size_t len) {
+  const uint8_t *p = (const uint8_t *)data;
+  uint32_t c = 0xFFFFFFFFu;
+  for (size_t i = 0; i < len; i++) {
+    c ^= p[i];
+    for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1)));
+  }
+  return ~c;
+}
+
+static bool sv_slot_blank(uint32_t slot) {
+  uint32_t w[4];
+  if (esp_flash_read(esp_flash_default_chip, w, SV_ADDR + slot * SV_SLOT, sizeof(w)) != ESP_OK)
+    return false;
+  return (w[0] & w[1] & w[2] & w[3]) == 0xFFFFFFFFu;
+}
+
+static bool sv_write_record(const char *why) {
   const uint32_t t0 = millis();
-  while (g_lcd_px >= SV_SAFE_PX && millis() - t0 < 40) yield();
-  while (g_lcd_px < SV_SAFE_PX && millis() - t0 < 40) yield();
-}
-
-// 非阻塞步进：主循环每圈调一次。只在帧末窗口的第一块里写——从检查到写完，
-// 离下一帧帧首至少还有「1 块扫描 + 垂直消隐」约 2.2ms，一块 64B 写完不到 1ms。
-static void sv_step() {
-  static uint32_t last_f = 0;
-  const uint32_t f = render_frame_count();
-  if (f != last_f) {
-    last_f = f;
-    s_sv_wr_inwin = false;
+  uint32_t slot = s_sv_next;
+  bool erased = false;
+  // 槽位非空：扇区起点就擦掉整扇区（旧的写一半残片也只是这一扇区里最老的记录），否则往后跳
+  while (!sv_slot_blank(slot)) {
+    if ((slot % SV_SLOTS_PER_SECTOR) == 0) {
+      if (esp_flash_erase_region(esp_flash_default_chip, SV_ADDR + slot * SV_SLOT, SV_SECTOR) != ESP_OK) {
+        Serial.printf("[save] erase fail slot=%lu\n", (unsigned long)slot);
+        return false;
+      }
+      erased = true;
+      break;
+    }
+    slot = (slot + 1) % SV_SLOTS;
   }
-  if (!s_sv_wr_addr || s_sv_wr_inwin) return;
-  if (g_lcd_px < SV_SAFE_PX) return;
-  s_sv_wr_inwin = true;
-  esp_flash_write(esp_flash_default_chip, s_sv_buf + s_sv_wr_off, s_sv_wr_addr + s_sv_wr_off,
-                  SV_CHUNK);
-  sv_after_chunk();
-}
-
-// 阻塞写完当前排队的存档（开机阶段 / 调试命令用）
-static void sv_drain() {
-  while (s_sv_wr_addr) {
-    sv_wait_window();
-    esp_flash_write(esp_flash_default_chip, s_sv_buf + s_sv_wr_off, s_sv_wr_addr + s_sv_wr_off,
-                    SV_CHUNK);
-    sv_after_chunk();
-  }
-}
-
-static void sv_begin() {
-  if (s_sv_wr_addr) {  // 上一份还没写完：等它写完再抄一份最新的（见 sv_after_chunk）
-    s_sv_wr_again = true;
-    return;
-  }
-  Save sv;
-  memset(&sv, 0, sizeof(sv));
-  sv.magic = SAVE_MAGIC;
-  sv.seq = ++s_sv_seq;
-  sv.coins = s_coins;
-  sv.light = ui_pack();
-  sv.water = s_water;
-  sv.tod = s_tod;
+  SaveRec *r = (SaveRec *)s_sv_buf;
+  memset(r, 0, sizeof(*r));
+  r->hdr.magic = SAVE_MAGIC;
+  r->hdr.ver = SAVE_VER;
+  r->hdr.bytes = (uint16_t)sizeof(SaveRec);
+  r->hdr.seq = s_sv_seq + 1;
+  r->d.coins = s_coins;
+  r->d.light = ui_pack();
+  r->d.water = s_water;
+  r->d.tod = s_tod;
   for (int i = 0; i < MAX_FISH; i++) {
     const Fish *f = &s_fish[i];
-    sv.f[i].growth = f->growth;
-    sv.f[i].hunger = f->hunger;
-    sv.f[i].happy = f->happy;
-    sv.f[i].depth = f->depth;
-    sv.f[i].alive = f->alive;
-    sv.f[i].ghost = f->ghost;
-    sv.f[i].kind = f->kind;
-    sv.f[i].pad = fish_scale_pad(f->scale);
+    r->d.f[i].growth = f->growth;
+    r->d.f[i].hunger = f->hunger;
+    r->d.f[i].happy = f->happy;
+    r->d.f[i].depth = f->depth;
+    r->d.f[i].alive = f->alive;
+    r->d.f[i].ghost = f->ghost;
+    r->d.f[i].kind = f->kind;
+    r->d.f[i].pad = fish_scale_pad(f->scale);
   }
-  if (s_sv_next >= SV_SLOTS) {  // 槽位写满：整区擦一次，这个操作很长，21 小时才碰一次
-    esp_flash_erase_region(esp_flash_default_chip, SV_ADDR, SV_REGION);
-    s_sv_next = 0;
+  r->hdr.crc = sv_crc32(&r->d, sizeof(r->d));
+  // flash 写期间 cache 挂起，数据源得在内部 RAM：抄到栈上再写
+  uint8_t tmp[sizeof(SaveRec)];
+  memcpy(tmp, s_sv_buf, sizeof(tmp));
+  const uint32_t t1 = millis();
+  const esp_err_t err = esp_flash_write(esp_flash_default_chip, tmp, SV_ADDR + slot * SV_SLOT, sizeof(tmp));
+  const uint32_t t2 = millis();
+  if (err != ESP_OK) {
+    Serial.printf("[save] write fail err=%d slot=%lu\n", (int)err, (unsigned long)slot);
+    return false;
   }
-  memset(s_sv_buf, 0, sizeof(s_sv_buf));
-  memcpy(s_sv_buf, &sv, sizeof(sv));
-  s_sv_wr_addr = SV_ADDR + (s_sv_next++) * SV_SLOT;
-  s_sv_wr_off = 0;
+  s_sv_seq = r->hdr.seq;
+  s_sv_next = (slot + 1) % SV_SLOTS;
+  Serial.printf("[save] %s slot=%lu seq=%lu bytes=%u erased=%d cost=%lums erase_ms=%lu write_ms=%lu\n", why,
+                (unsigned long)slot, (unsigned long)s_sv_seq, (unsigned)sizeof(SaveRec), (int)erased,
+                (unsigned long)(t2 - t0), (unsigned long)(erased ? t1 - t0 : 0),
+                (unsigned long)(t2 - t1));
+  return true;
 }
 
-// 调试用：立刻存一次，并打出一共花了多久（分块写，每块等一个帧末空档）
+// 调试用：立刻存一次（不等去抖）
 void game_save_now() {
-  const uint32_t t0 = millis();
-  sv_begin();
-  sv_drain();
-  Serial.printf("[save] slot=%lu seq=%lu cost=%lums\n", (unsigned long)(s_sv_next - 1),
-                (unsigned long)s_sv_seq, (unsigned long)(millis() - t0));
+  s_save_dirty = false;
+  sv_write_record("manual");
 }
 
 // 调试用：擦掉裸存档区，让下次开机回到 NVS 老存档重新迁移
 void game_save_erase() {
-  s_sv_wr_addr = 0;  // 排队没写完的也一并作废
-  s_sv_wr_again = false;
+  s_save_dirty = false;
+  const uint32_t t0 = millis();
   esp_flash_erase_region(esp_flash_default_chip, SV_ADDR, SV_REGION);
   s_sv_next = 0;
   s_sv_seq = 0;
-  Serial.println("[save] erased");
+  Serial.printf("[save] erased cost=%lums\n", (unsigned long)(millis() - t0));
 }
 
 static bool load_game() {
-  static uint8_t buf[SV_SLOT];
-  Save best;
+  static uint8_t buf[sizeof(SaveRec)];
+  SaveRec best;
   bool found = false;
   uint32_t best_slot = 0;
+  struct SaveV1 {
+    uint32_t magic;
+    uint32_t seq;
+    int32_t coins, light;
+    float water, tod;
+    FishSave f[MAX_FISH];
+  };
+  static SaveV1 best_v1;
+  bool found_v1 = false;
+  uint32_t best_v1_slot = 0;
+  const uint32_t v2_tag = ((uint32_t)sizeof(SaveRec) << 16) | SAVE_VER;
   for (uint32_t i = 0; i < SV_SLOTS; i++) {
-    if (esp_flash_read(esp_flash_default_chip, buf, SV_ADDR + i * SV_SLOT, SV_SLOT) != ESP_OK) continue;
-    Save sv;
-    memcpy(&sv, buf, sizeof(sv));
-    if (sv.magic != SAVE_MAGIC) continue;
-    if (!found || sv.seq > best.seq) {
-      best = sv;
-      best_slot = i;
-      found = true;
+    if (esp_flash_read(esp_flash_default_chip, buf, SV_ADDR + i * SV_SLOT, sizeof(buf)) != ESP_OK) continue;
+    uint32_t word0, word4;
+    memcpy(&word0, buf, 4);
+    memcpy(&word4, buf + 4, 4);
+    if (word0 != SAVE_MAGIC) continue;
+    if (word4 == v2_tag) {  // v2：CRC 不对说明上次写一半断电，丢掉
+      SaveRec r;
+      memcpy(&r, buf, sizeof(r));
+      if (r.hdr.bytes != sizeof(SaveRec) || sv_crc32(&r.d, sizeof(r.d)) != r.hdr.crc) continue;
+      if (!found || r.hdr.seq > best.hdr.seq) {
+        best = r;
+        best_slot = i;
+        found = true;
+      }
+    } else if (word4 != 0xFFFFFFFFu && word4 <= 1000000u) {  // 老 v1 布局：magic 后紧跟 seq
+      SaveV1 v1;
+      memcpy(&v1, buf, sizeof(v1));
+      if (!found_v1 || v1.seq > best_v1.seq) {
+        best_v1 = v1;
+        best_v1_slot = i;
+        found_v1 = true;
+      }
     }
   }
-  if (!found) {  // 裸区没有存档：先试老格式（NVS 的 sv 键），迁过来
-    // 老结构没有 seq 字段，字段偏移和新结构不一样，必须按老结构读再逐字段搬
-    struct SaveLegacy {
+  SaveData d;
+  uint32_t src_slot = 0, src_seq = 0;
+  const char *src = "";
+  bool migrated = false;
+  if (found) {
+    d = best.d;
+    src_slot = best_slot;
+    src_seq = best.hdr.seq;
+    src = "raw";
+    s_sv_next = (best_slot + 1) % SV_SLOTS;
+    s_sv_seq = best.hdr.seq;
+  } else if (found_v1) {
+    d.coins = best_v1.coins;
+    d.light = best_v1.light;
+    d.water = best_v1.water;
+    d.tod = best_v1.tod;
+    memcpy(d.f, best_v1.f, sizeof(d.f));
+    src_slot = best_v1_slot;
+    src_seq = best_v1.seq;
+    src = "v1-migrate";
+    migrated = true;
+  } else {  // 裸区没有存档：试更早的 NVS 存档（sv 键），迁过来
+    struct SaveNvs {
       uint32_t magic;
       int32_t coins, light;
       float water, tod;
       FishSave f[MAX_FISH];
     };
-    SaveLegacy old;
+    SaveNvs old;
     if (s_prefs.getBytes("sv", &old, sizeof(old)) != (int)sizeof(old)) return false;
     if (old.magic != SAVE_MAGIC) return false;
-    best.magic = old.magic;
-    best.seq = 0;
-    best.coins = old.coins;
-    best.light = old.light;
-    best.water = old.water;
-    best.tod = old.tod;
-    memcpy(best.f, old.f, sizeof(best.f));
-    esp_flash_erase_region(esp_flash_default_chip, SV_ADDR, SV_REGION);  // 开机擦，屏幕还没启动
+    d.coins = old.coins;
+    d.light = old.light;
+    d.water = old.water;
+    d.tod = old.tod;
+    memcpy(d.f, old.f, sizeof(d.f));
+    src = "nvs-migrate";
+    migrated = true;
+  }
+  if (migrated) {
     s_sv_next = 0;
     s_sv_seq = 0;
-  } else {
-    s_sv_next = best_slot + 1;
-    s_sv_seq = best.seq;
   }
-  s_coins = best.coins < 0 ? 0 : best.coins;
-  if (!ui_unpack(best.light)) {  // 老存档只有灯光档位：亮度和静音回 NVS 里读
-    s_light = best.light < 0 || best.light > 3 ? 0 : best.light;
+  s_coins = d.coins < 0 ? 0 : d.coins;
+  if (!ui_unpack(d.light)) {  // 老存档只有灯光档位：亮度和静音回 NVS 里读
+    s_light = d.light < 0 || d.light > 3 ? 0 : d.light;
     load_ui();
   }
-  s_water = clampf(best.water, 0, 100);
-  s_tod = best.tod - (int)best.tod;
+  s_water = clampf(d.water, 0, 100);
+  s_tod = d.tod - (int)d.tod;
   int n_alive = 0;
   for (int i = 0; i < MAX_FISH; i++)
-    if (best.f[i].alive) n_alive++;
-  Serial.printf("[load] %s slot=%lu seq=%lu coins=%ld alive=%d\n", found ? "raw" : "nvs-migrate",
-                (unsigned long)best_slot, (unsigned long)best.seq, (long)best.coins, n_alive);
+    if (d.f[i].alive) n_alive++;
+  Serial.printf("[load] %s slot=%lu seq=%lu coins=%ld alive=%d\n", src, (unsigned long)src_slot,
+                (unsigned long)src_seq, (long)d.coins, n_alive);
   for (int i = 0; i < MAX_FISH; i++) {
-    const FishSave *svf = &best.f[i];
+    const FishSave *svf = &d.f[i];
     Fish *f = &s_fish[i];
     f->alive = svf->alive;
     f->ghost = svf->ghost;
@@ -621,6 +663,7 @@ static bool load_game() {
     if (!s_fish[i].alive) continue;
     if (alive++ >= MAX_ALIVE) s_fish[i].alive = 0;
   }
+  if (migrated) sv_write_record("migrate");  // 迁完立刻存成 v2
   return true;
 }
 
@@ -727,6 +770,7 @@ void game_init() {
   for (int i = 0; i < 64; i++) s_sin64[i] = (int8_t)(sinf((float)i * 6.2831853f / 64.0f) * 127.0f);
 
   s_prefs.begin("cyberfish", false);
+  s_sv_buf = (uint8_t *)heap_caps_malloc(SV_SLOT, MALLOC_CAP_SPIRAM);
   const bool has = load_game();
 
   static const Plant PLANTS[MAX_PLANT] = {
@@ -747,8 +791,7 @@ void game_init() {
 
   if (!has) {
     for (int i = 0; i < 5; i++) spawn_fish(i, true);
-    sv_begin();    // 屏幕还没启动，直接写完
-    sv_drain();
+    sv_write_record("init");
   } else {
     for (int i = 0; i < MAX_FISH; i++) {
       if (!s_fish[i].alive) continue;
@@ -858,6 +901,7 @@ static void eat(int i, int k) {
   }
   for (int s = 0; s < 3; s++)
     spark_add(fx + rnd(-8, 8), fy + rnd(-8, 8), 0, 2, COL_SPARK, 0.35f, -20.0f);
+  game_save_request();
 }
 
 static void do_button(int id) {
@@ -870,6 +914,7 @@ static void do_button(int id) {
   }
   if (id == 1) {
     s_light = (s_light + 1) % 4;
+    game_save_request();
     return;
   }
   if (s_coins < BTN_COST[id]) {
@@ -898,6 +943,7 @@ static void do_button(int id) {
     say("新鱼诞生", 3.0f);
     buzzer_sfx(SFX_ODE);
   }
+  game_save_request();
 }
 
 void game_touch_down(int x, int y) {
@@ -954,6 +1000,7 @@ void game_touch_down(int x, int y) {
         f->flash = 1.0f;
         say("复活", 2.5f);
         buzzer_sfx(SFX_REVIVE);
+        game_save_request();
       } else {
         say("金币不足", 2.0f);
         buzzer_sfx(SFX_ALERT);
@@ -962,6 +1009,7 @@ void game_touch_down(int x, int y) {
       f->happy = fminf(100.0f, f->happy + 20.0f);
       f->flash = 1.0f;
       buzzer_note(fish_note(f), 140);
+      game_save_request();
     }
     spark_add(f->x - 4, f->y - 14, 1, 2, COL_HEART, 1.3f, -28.0f);
     return;
@@ -1016,6 +1064,7 @@ void game_shake(float strength) {
   }
   for (int k = 0; k < 10; k++) bubble_add(rnd(30, 450), rnd(300, 520), 1 + esp_random() % 3);
   s_water -= 1.5f;
+  game_save_request();
 }
 
 int game_fish_alive() { return alive_count(); }
@@ -1037,6 +1086,7 @@ static void update_fish(float dt, float night) {
         f->ghost = 1;
         say("变成幽灵", 3.0f);
         buzzer_sfx(SFX_DIE);
+        game_save_request();
       }
     } else if (f->ghost_t > 0) {
       f->ghost_t -= dt * 2.0f;
@@ -1226,12 +1276,9 @@ static void update_stats(float dt) {
   }
 
   s_save_t += dt;
-  // 写 NVS 一次 4–5ms，擦页要 24–27ms，而帧末能躲的空档只有 2.7ms，躲不掉就会撕一道横线。
-  // 所以自动存档拉长到 10 分钟：撕裂从每 20 秒一次降到每 10 分钟一次，擦页从每 3 分钟降到每 30 分钟。
-  // 彻底解决要换掉 NVS（开机擦好专用 flash 区，运行期只做短写入）。
-  if (s_save_t > 600.0f) {
+  if (s_save_t > 600.0f) {  // 保底：没有事件触发也 10 分钟落一次盘
     s_save_t = 0;
-    sv_begin();  // 非阻塞：后面的 sv_step 每帧末写一块
+    game_save_request();
   }
 }
 
@@ -1305,13 +1352,11 @@ void game_update(float dt) {
     s_gprof[1] += c - b;
     s_gprof[2] += d - c;
   }
-  // 亮度/静音改过就立刻存一次：裸存档分块写，每块等帧末空档，不会把屏幕中断推迟
-  if (s_ui_dirty) {
-    s_ui_dirty = false;
-    sv_begin();
-  }
   const uint32_t e = xthal_get_ccount();
-  sv_step();
+  if (s_save_dirty && (int32_t)(millis() - s_save_due_ms) >= 0) {
+    s_save_dirty = false;
+    sv_write_record("auto");
+  }
   s_gprof[3] += xthal_get_ccount() - e;
   s_gprof[4] += xthal_get_ccount() - pt0;
 }
