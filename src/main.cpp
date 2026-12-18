@@ -765,6 +765,7 @@ void loop() {
     lb.u("fish", (unsigned long)game_fish_alive());
     lb.u("coins", (unsigned long)game_coins());
     lb.u("happy_coin", (unsigned long)game_happy_coin());
+    lb.u("alert_cnt", (unsigned long)game_alert_count());
     lb.u("heap", (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     lb.u("ovf", (unsigned long)render_bin_overflow());
     lb.u("fpool", (unsigned long)render_fpool_peak());

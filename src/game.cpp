@@ -265,6 +265,17 @@ static const float HAPPY_COIN_WAIT_MIN = 16.0f;   // 高心情吐金币周期（
 static const float HAPPY_COIN_WAIT_MAX = 28.0f;
 static const float HAPPY_GROW_MUL = 1.25f;        // 高心情成长倍率
 static const float HAPPY_LO_SPEED = 0.55f;        // 低心情巡游速度倍率
+// ---- 作息 / 休憩 / 警报参数 ----
+static const float HUNGER_DECAY = 0.008f;         // 吃饱到饿约 3.5 小时
+static const float WATER_DECAY = 0.003f;          // 满水到空约 9 小时
+static const float REST_IDLE_SECS = 180.0f;       // 无人打扰这么久后进入休憩（深睡）
+static const float REST_HUNGER_MUL = 0.15f;       // 休憩时饥饿衰减倍率
+static const float REST_HOLD_SECS = 86400.0f;     // 休憩保持到被触摸/喂食唤醒
+static const int REST_DIM = 205;                  // 休憩时发色压暗倍率（0..256）
+static const float ALERT_CHECK_SECS = 1.0f;
+static const float ALERT_WATER_LEVEL = 30.0f;
+static const float ALERT_HUNGRY_LEVEL = 25.0f;
+enum AlertState : uint8_t { ALERT_OK = 0, ALERT_HUNGRY, ALERT_WATER, ALERT_GHOST };
 // 各品种的条纹位置（脊盘下标 0..9）
 static const uint16_t FISH_BAND_MASK[FISH_KIND_N] = {
     0x124,  // 小丑鱼：2、5、8 三道白环
@@ -334,7 +345,10 @@ static bool s_hud = false;
 static bool s_finger = false;
 static int s_finger_x = 0, s_finger_y = 0;
 static float s_finger_t = 0;
-static float s_coin_t = 0, s_alert_t = 6, s_save_t = 0;
+static float s_coin_t = 0, s_alert_t = 1.0f, s_save_t = 0;
+static float s_idle_t = 0;       // 距上次触摸/晃动的秒数，用于进入休憩态
+static uint8_t s_alert_state = ALERT_OK;
+static uint32_t s_alert_cnt = 0;  // 诊断：警报（状态切换）累计响过几次
 static float s_emit_t[3] = {0.2f, 0.5f, 0.9f};
 static float s_btn_flash[4];
 static float s_night_prev = 0;
@@ -1094,12 +1108,19 @@ static void do_button(int id) {
   game_save_request();
 }
 
+// 任何触摸/晃动都算有人打扰：立刻醒来并重新计休憩倒计时
+static void wake_fish() {
+  s_idle_t = 0;
+  for (int i = 0; i < MAX_FISH; i++) s_fish[i].rest_t = 0;
+}
+
 void game_touch_down(int x, int y) {
   // 外部输入（触摸芯片 / 串口调试）在这里统一夹到屏幕内，后面按坐标分区的下标才安全
   if (x < 0) x = 0;
   if (x >= SCR_W) x = SCR_W - 1;
   if (y < 0) y = 0;
   if (y >= SCR_H) y = SCR_H - 1;
+  wake_fish();
   if (y >= BOT_HUD_Y) {
     do_button(x / 120);
     return;
@@ -1178,6 +1199,7 @@ void game_touch_move(int x, int y) {
   if (x >= SCR_W) x = SCR_W - 1;
   if (y < 0) y = 0;
   if (y >= SCR_H) y = SCR_H - 1;
+  wake_fish();
   if (s_drag) {
     bright_from_x(x);
     return;
@@ -1202,6 +1224,7 @@ void game_touch_up() {
 
 void game_shake(float strength) {
   if (!s_live) return;
+  wake_fish();
   s_wave = 4.5f;
   buzzer_sfx(SFX_SHAKE);
   for (int i = 0; i < MAX_FISH; i++) {
@@ -1218,6 +1241,7 @@ void game_shake(float strength) {
 int game_fish_alive() { return alive_count(); }
 int game_coins() { return s_coins; }
 uint32_t game_happy_coin() { return s_happy_coin; }
+uint32_t game_alert_count() { return s_alert_cnt; }
 
 // ---------------- 仿真 ----------------
 static void update_fish(float dt, float night) {
@@ -1229,8 +1253,11 @@ static void update_fish(float dt, float night) {
     if (f->scare > 0) f->scare -= dt;
     if (f->show_t > 0) f->show_t -= dt;
     if (f->rest_t > 0) f->rest_t -= dt;
+    if (!f->ghost && s_idle_t >= REST_IDLE_SECS && f->rest_t <= 0) f->rest_t = REST_HOLD_SECS;
 
-    f->hunger -= dt * 0.14f * (s_water < 20 ? 2.0f : 1.0f);
+    float hd = HUNGER_DECAY * (s_water < 20 ? 2.0f : 1.0f);
+    if (f->rest_t > 0 && !f->ghost) hd *= REST_HUNGER_MUL;
+    f->hunger -= dt * hd;
     if (f->hunger < 0) f->hunger = 0;
     f->happy -= dt * HAPPY_DECAY;
     if (f->happy < 0) f->happy = 0;
@@ -1238,7 +1265,6 @@ static void update_fish(float dt, float night) {
       f->ghost_t += dt;
       if (f->ghost_t > 18.0f) {
         f->ghost = 1;
-        say("变成幽灵", 3.0f);
         buzzer_sfx(SFX_DIE);
         game_save_request();
       }
@@ -1445,8 +1471,41 @@ static void update_world(float dt) {
   }
 }
 
+// 警报只在状态切换时响一次：进入饿/水脏/幽灵才提示并响铃，持续期间保持安静；
+// 状态恢复正常后再次出现才算新一轮切换
+static void update_alerts() {
+  bool ghost = false;
+  int hungry = 0;
+  for (int i = 0; i < MAX_FISH; i++) {
+    const Fish *f = &s_fish[i];
+    if (!f->alive) continue;
+    if (f->ghost) ghost = true;
+    else if (f->hunger < ALERT_HUNGRY_LEVEL) hungry++;
+  }
+  uint8_t st = ALERT_OK;
+  if (ghost) st = ALERT_GHOST;
+  else if (s_water < ALERT_WATER_LEVEL) st = ALERT_WATER;
+  else if (hungry) st = ALERT_HUNGRY;
+  if (st == s_alert_state) return;
+  s_alert_state = st;
+  if (st == ALERT_GHOST) {
+    s_alert_cnt++;
+    say("变成幽灵", 3.0f);  // 变幽灵那一刻已经播过 SFX_DIE，这里不再叠警报音
+  } else if (st == ALERT_WATER) {
+    s_alert_cnt++;
+    say("水该换了", 3.0f);
+    buzzer_sfx(SFX_ALERT);
+  } else if (st == ALERT_HUNGRY) {
+    s_alert_cnt++;
+    say("鱼饿了", 3.0f);
+    buzzer_sfx(SFX_ALERT);
+  }
+}
+
 static void update_stats(float dt) {
-  s_water -= dt * 0.06f;
+  if (s_finger || s_drag) s_idle_t = 0;
+  else s_idle_t += dt;
+  s_water -= dt * WATER_DECAY;
   if (s_water < 0) s_water = 0;
   const float m = (100.0f - s_water) / 100.0f;
   s_murk = m * m;
@@ -1462,26 +1521,8 @@ static void update_stats(float dt) {
 
   s_alert_t -= dt;
   if (s_alert_t <= 0) {
-    int hungry = 0, ghost = 0;
-    for (int i = 0; i < MAX_FISH; i++) {
-      if (!s_fish[i].alive) continue;
-      if (s_fish[i].ghost) ghost++;
-      else if (s_fish[i].hunger < 25) hungry++;
-    }
-    if (ghost) {
-      say("变成幽灵", 3.0f);
-      s_alert_t = 14;
-    } else if (s_water < 30) {
-      say("水该换了", 3.0f);
-      buzzer_sfx(SFX_ALERT);
-      s_alert_t = 16;
-    } else if (hungry) {
-      say("鱼饿了", 3.0f);
-      buzzer_sfx(SFX_ALERT);
-      s_alert_t = 16;
-    } else {
-      s_alert_t = 2;
-    }
+    s_alert_t = ALERT_CHECK_SECS;
+    update_alerts();
   }
 
   s_save_t += dt;
@@ -1819,6 +1860,13 @@ static void build_fish(Snapshot *s, Fish *f) {
     o->pal[FP_RIM] = dim565(o->pal[FP_RIM], k);
     o->pal[FP_HI] = dim565(o->pal[FP_HI], k);
     o->pal[FP_GLOW] = dim565(o->pal[FP_GLOW], k);
+  }
+  if (f->state == FSTATE_SLEEP) {  // 休憩：整条鱼发色略暗
+    for (int k = 0; k < SPINE_N; k++) o->pal[FP_DISC + k] = dim565(o->pal[FP_DISC + k], REST_DIM);
+    for (int k = 0; k < 3; k++) o->pal[FP_FIN + k] = dim565(o->pal[FP_FIN + k], REST_DIM);
+    o->pal[FP_RIM] = dim565(o->pal[FP_RIM], REST_DIM);
+    o->pal[FP_HI] = dim565(o->pal[FP_HI], REST_DIM);
+    o->pal[FP_GLOW] = dim565(o->pal[FP_GLOW], REST_DIM);
   }
   if (f->flash > 0) {
     const int t = (int)(fminf(1.0f, f->flash) * 150.0f);
